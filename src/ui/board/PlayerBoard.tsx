@@ -161,7 +161,6 @@ export function PlayerBoard({
   hpChangeDelays,
   flipped,
   onDragPress,
-  canDropOnStack,
   canDropOnSlot,
   onStackClick,
   onSupportClick,
@@ -190,7 +189,6 @@ export function PlayerBoard({
     payload: DragPayload,
     event: ReactPointerEvent<HTMLElement>,
   ) => void;
-  canDropOnStack: (pos: StagePosition) => boolean;
   canDropOnSlot: (slot: "center" | "collab" | "backArea") => boolean;
   onStackClick: (player: PlayerId, pos: StagePosition) => void;
   onSupportClick: (player: PlayerId, pos: StagePosition, uid: string) => void;
@@ -252,9 +250,7 @@ export function PlayerBoard({
     label: string,
     slotKind?: "center" | "collab",
   ) => {
-    const stackDroppable = !!stack && canDropOnStack(pos);
     const slotDroppable = !!slotKind && canDropOnSlot(slotKind);
-    const droppable = stackDroppable || slotDroppable;
     return (
       <div
         className={`slot${targeting && stack ? (canSelectStack?.(player, pos) ? " target-candidate" : " target-unavailable") : ""}`}
@@ -282,13 +278,12 @@ export function PlayerBoard({
               onDragPress={(event) =>
                 onDragPress({ kind: "stack", pos }, event)
               }
-              droppable={droppable}
               actionClassFor={actionClassFor}
             />
           </div>
         ) : (
           <div
-            className={`slot-empty${droppable ? " drop-ok" : ""}`}
+            className={`slot-empty${slotDroppable ? " drop-ok" : ""}`}
             data-drop-player={player}
             data-drop-slot={slotKind}
           />
@@ -384,7 +379,6 @@ export function PlayerBoard({
                   onDragPress={(event) =>
                     onDragPress({ kind: "stack", pos: { back: i } }, event)
                   }
-                  droppable={canDropOnStack({ back: i })}
                   actionClassFor={actionClassFor}
                 />
               </div>
@@ -532,7 +526,6 @@ function StackView({
   showPreview,
   draggable,
   onDragPress,
-  droppable,
   actionClassFor,
 }: {
   game: GameState;
@@ -550,7 +543,6 @@ function StackView({
   showPreview: boolean;
   draggable?: boolean;
   onDragPress?: (event: ReactPointerEvent<HTMLDivElement>) => void;
-  droppable?: boolean;
   actionClassFor: (uid: string) => string | undefined;
 }) {
   const clock = useAnimationClock();
@@ -637,7 +629,7 @@ function StackView({
       className={`stack-wrap${stack.resting ? " stack-resting" : ""}${stackActionClass}`}
       data-combat-stack-id={stack.id}
     >
-      <div className={`stack-cards${droppable ? " drop-ok" : ""}`}>
+      <div className="stack-cards">
         {bloomUnderlayUid && (
           <div className="stack-action-underlay" aria-hidden="true">
             <CardView

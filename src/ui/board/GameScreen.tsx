@@ -20,7 +20,7 @@ import type { Selection } from "./types";
 export type { DeckFlightGeometry } from "../effects/drawFlights";
 // 対戦画面の表示・操作：screen。
 import { getCard, yellColorHex } from "../../data/loader";
-import type { SupportCard, Color } from "../../data/types";
+import type { Card, SupportCard, Color } from "../../data/types";
 import { validateGameAction } from "../../game/actions";
 import type { GameAction } from "../../game/actions";
 import * as E from "../../game/engine";
@@ -98,6 +98,22 @@ type BatonPayment = {
   required: number;
   selected: Set<string>;
 } | null;
+
+function handTargetKind(card: Card) {
+  if (
+    card.cardType === "support" &&
+    (card.supportType === "ツール" ||
+      card.supportType === "マスコット" ||
+      card.supportType === "ファン")
+  )
+    return "attach";
+  if (
+    card.cardType === "holomen" &&
+    (card.bloomLevel === "1st" || card.bloomLevel === "2nd")
+  )
+    return "bloom";
+  return null;
+}
 
 const STEP_LABELS: Record<string, string> = {
   reset: "リセット",
@@ -305,7 +321,10 @@ export function GameScreen({
   // Pointer Eventsによるドラッグ (マウス/タッチ両対応)。
   // ゴーストや長押し判定はフック側、ドロップ先の解決は performDrop が担う
   const cardDrag = useCardDrag({
-    onDragStart: (payload) => setDrag(payload),
+    onDragStart: (payload) => {
+      closeSelectedCard();
+      setDrag(payload);
+    },
     onDrop: (payload, element) => {
       setDrag(null);
       performDrop(payload, element);
@@ -583,17 +602,10 @@ export function GameScreen({
       if (!me.hand.includes(p.uid)) return false;
       const cardId = game.uidToCard[p.uid];
       if (!cardId) return false;
-      const c = getCard(cardId);
-      if (c.cardType === "holomen")
-        return isMain && E.canBloom(game, p.uid, pos).ok;
-      if (c.cardType === "support")
-        return (
-          isMain &&
-          (c.supportType === "ツール" ||
-            c.supportType === "マスコット" ||
-            c.supportType === "ファン") &&
-          E.canAttachSupportFromHand(game, p.uid, pos).ok
-        );
+      const kind = handTargetKind(getCard(cardId));
+      if (kind === "bloom") return isMain && E.canBloom(game, p.uid, pos).ok;
+      if (kind === "attach")
+        return isMain && E.canAttachSupportFromHand(game, p.uid, pos).ok;
     }
     if (p.kind === "stack" && p.pos === "center" && typeof pos !== "string")
       return isMain && E.canBatonTouch(game, pos.back).ok;
@@ -864,15 +876,19 @@ export function GameScreen({
     setSelection({ kind: "stack", player, pos });
   };
 
-  /** タップ2段階モード中に対象候補として光らせるか */
-  const canTargetStackInMode = (
-    mode: { kind: "bloom" | "attach"; uid: string },
-    pos: StagePosition,
-  ): boolean =>
-    isMain &&
-    (mode.kind === "bloom"
-      ? E.canBloom(game, mode.uid, pos).ok
-      : E.canAttachSupportFromHand(game, mode.uid, pos).ok);
+  // ドラッグ中もカード本体を強調し、空き枠や盤面へのドロップと区別する。
+  const dragTargetsStack =
+    drag?.kind === "cheer" ||
+    (isMain &&
+      ((drag?.kind === "stack" && drag.pos === "center") ||
+        (drag?.kind === "hand" &&
+          !!game.uidToCard[drag.uid] &&
+          !!handTargetKind(getCard(game.uidToCard[drag.uid])))));
+  const highlightStack =
+    drag && dragTargetsStack
+      ? (player: PlayerId, pos: StagePosition) =>
+          canDropOnStackFor(player, drag, pos)
+      : canSelectStack;
 
   /** 対象候補は拡大ボタンで確認し、対象外はカード本体から確認する。 */
   const canPreviewStackWhileSelecting = (
@@ -1708,13 +1724,7 @@ export function GameScreen({
         ownStacks.some(
           ({ pos }) => E.canAttachSupportFromHand(game, uid, pos).ok,
         );
-      const targetKind =
-        card.cardType === "support" && !usableSupport
-          ? "attach"
-          : card.cardType === "holomen" &&
-              (card.bloomLevel === "1st" || card.bloomLevel === "2nd")
-            ? "bloom"
-            : null;
+      const targetKind = handTargetKind(card);
       const attachFailures =
         targetKind === "attach" && !spectator && !supportReason
           ? handTargetFailures(game, seat, uid, "attach")
@@ -2429,12 +2439,9 @@ export function GameScreen({
             hpChangeDelays={hpChangeDelays}
             flipped
             onDragPress={cardDrag.press}
-            canDropOnStack={(pos) =>
-              !!drag && canDropOnStackFor(opp, drag, pos)
-            }
             canDropOnSlot={() => false}
-            targeting={selectingStack}
-            canSelectStack={canSelectStack}
+            targeting={selectingStack || dragTargetsStack}
+            canSelectStack={highlightStack}
             onStackClick={onStackClick}
             onSupportClick={onSupportClick}
             onCardPreview={openCardPreview}
@@ -2453,16 +2460,9 @@ export function GameScreen({
             onInspect={onInspectReplayArea}
             hpChangeDelays={hpChangeDelays}
             onDragPress={cardDrag.press}
-            canDropOnStack={(pos) =>
-              drag
-                ? canDropOnStackFor(seat, drag, pos)
-                : handTargetMode
-                  ? canTargetStackInMode(handTargetMode, pos)
-                  : false
-            }
             canDropOnSlot={(slot) => !!drag && canDropOnSlotFor(drag, slot)}
-            targeting={selectingStack}
-            canSelectStack={canSelectStack}
+            targeting={selectingStack || dragTargetsStack}
+            canSelectStack={highlightStack}
             onStackClick={onStackClick}
             onSupportClick={onSupportClick}
             onCardPreview={openCardPreview}

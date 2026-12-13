@@ -270,7 +270,8 @@ type HiddenZone = (typeof HIDDEN_ZONES)[number];
 
 /** 公開領域へ現れたカードの出所として、行き先ごとに認める非公開領域。 */
 const REVEAL_SOURCES: Partial<Record<ActionZone, readonly HiddenZone[]>> = {
-  stage: ["hand"],
+  // フレンドリーパソコン等で、公開前の山札から複数枚が直接登場する。
+  stage: ["hand", "deck"],
   resolving: ["hand"],
   attached: ["hand"],
   yell: ["cheerDeck", "life"],
