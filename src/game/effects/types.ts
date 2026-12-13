@@ -39,6 +39,7 @@ export interface CardFilter {
   /** LIMITED以外に限定 */
   excludeLimited?: boolean;
   unlimitedOnly?: boolean;
+  hasExtra?: boolean;
   /** コラボエフェクトを持つホロメン */
   hasCollabEffect?: boolean;
   /** ブルームエフェクトを持つホロメン */
@@ -115,6 +116,9 @@ export interface TargetFilter {
   /** 何らかのサポートカードが付いている */
   hasAttachedSupport?: boolean;
   hasAttachedFilter?: CardFilter;
+  withoutAttachment?: CardFilter;
+  sameNameAsOshi?: boolean;
+  minYells?: number;
   /** 効果の発生源自身を除く */
   excludeSource?: boolean;
   /** 付け替えるエールの元の保持者を除く (発生源と異なる場合もある) */
@@ -158,6 +162,9 @@ export interface TargetFilter {
 // 条件
 // ------------------------------------------------------------
 export type Cond =
+  | { c: "lifeLostAtLeast"; n: number }
+  | { c: "sameNameBloomSet" }
+  | { c: "oppStageAll"; filter: TargetFilter }
   | { c: "oppHandAtLeast"; n: number }
   | { c: "oppHoloPowerAtLeast"; n: number }
   | { c: "oshiHasStageSkill" }
@@ -186,7 +193,7 @@ export type Cond =
     }
   | { c: "selfHasYell"; color: Color; n: number }
   | { c: "selfHasYellExcept"; color: Color; n: number } // このホロメンに(色)以外のエールがn枚以上
-  | { c: "selfYellCount"; n: number } // このホロメンにエールがn枚以上付いている (色不問)
+  | { c: "selfYellCount"; colors?: Color[]; n: number } // このホロメンにエールがn枚以上付いている (色不問)
   | { c: "centerDamaged" } // 自分のセンターホロメンのHPが減っている
   | { c: "oppBackDamaged" } // 相手のバックホロメンのHPが減っている
   | { c: "oppBackDamagedCount"; n: number } // 相手のHPが減っているバックホロメンがn人以上いる
@@ -246,7 +253,7 @@ export type Cond =
   | { c: "stackedEq"; n: number; atLeast?: boolean }
   | { c: "centerStackedAtLeast"; n: number }
   | { c: "stageCountAtMost"; n: number }
-  | { c: "artDowned"; pos?: "center" | "collab" } // このアーツで相手の(指定ポジションの)ホロメンをダウンさせた (ダウン時能力の解決中)
+  | { c: "artDowned"; minDamage?: number; pos?: "center" | "collab" } // このアーツで相手の(指定ポジションの)ホロメンをダウンさせた (ダウン時能力の解決中)
   | { c: "artOverkillAtLeast"; n: number } // このアーツの与ダメが残りHPをn以上オーバー
   | { c: "secondPlayerFirstTurn" }
   | { c: "revealedMatches"; filter: CardFilter } // 公開したカードがすべて条件を満たす
@@ -320,6 +327,26 @@ export interface TriggerAbility {
 }
 
 export type Op =
+  | { t: "continueYellCost"; cost: Extract<Op, { t: "archiveSelfYell" }> }
+  | { t: "recoverPaidHoloPower" }
+  | { t: "sendOppYell"; n: number; drawPerSent?: boolean; max?: number }
+  | { t: "repeatAfterArt"; different: boolean }
+  | { t: "restDamagedTarget" }
+  | { t: "setOshiCost"; name: string; from: number; cost: number }
+  | { t: "oppArchiveToBottom" }
+  | { t: "oppDiscardTool" }
+  | { t: "drawPerRecipient" }
+  | { t: "swapOnCenterDown"; name: string }
+  | { t: "schedulePerformance"; effect: "restCenter" }
+  | { t: "schedulePerformance"; effect: "discard"; n: number }
+  | { t: "oppArchiveHoloPower"; n: number }
+  | { t: "returnTopLife" }
+  | { t: "restScheduledCenter"; id: number }
+  | {
+      t: "attachOppYell";
+      n: number;
+      drawPerSent?: boolean;
+    }
   | { t: "repeatDifferentArtNow"; cardId: string; index: number }
   | { t: "turnBloomLevel"; level: "2nd" }
   | { t: "turnArtReduceFrom"; names: string[]; level: "1st"; value: number }
@@ -333,7 +360,7 @@ export type Op =
   | { t: "draw"; n: number; optional?: boolean; fromBottom?: boolean }
   | { t: "oppDraw"; n: number; optional?: boolean }
   | { t: "oppArchiveHand"; n: number } // 相手は自身の手札n枚を(選んで)アーカイブする
-  | { t: "drawUntil"; n: number }
+  | { t: "drawUntil"; n: number | "stageYell" }
   | { t: "drawUntilStageNames"; names: string[]; cap?: number } // 手札がステージの〈N〉の枚数と同じになるまで引く (capは上限)
   | {
       t: "drawThenArchive";
@@ -368,6 +395,7 @@ export type Op =
         | { kind: "backTag"; tag: string }
         | { kind: "backTagDistinct"; tag: string }
         | { kind: "stageYell" }
+        | { kind: "boundYell" }
         | { kind: "milled" }
         | { kind: "diceRolls" }
         | { kind: "archiveFilter"; filters: CardFilter[] } // 自分のアーカイブの(F)枚数 (いずれかに一致)
@@ -474,6 +502,7 @@ export type Op =
       drawUntilRoll?: boolean;
       /** 出た目の合計1につきアーツ+X */
       sumArtPlus?: number;
+      sumAtLeast?: { n: number; ops: Op[] };
       /** 集計分岐: 奇数がX回以上出たなら (全ロール終了後に評価) */
       aggOdd?: { atLeast: number; ops: Op[] };
       /** engine内部: 「振る時」リアクティブ(目の宣言)を確認済み */
@@ -559,7 +588,13 @@ export type Op =
       /** 支払いコストなら全人数を要求する。必須効果の対象不足では後続を止めない。 */
       cost?: boolean;
     } // 自分のバックホロメンをデッキの下に戻す (エール/サポートはアーカイブ)
-  | { t: "millCheer"; n: number; max?: number } // max指定で「n〜max枚」。アーカイブ前に枚数を決める
+  | {
+      t: "millCheer";
+      n: number;
+      max?: number;
+      subSkipUids?: string[];
+      requireFullPayment?: boolean;
+    } // max指定で「n〜max枚」。アーカイブ前に枚数を決める
   | {
       t: "revealTop";
       n: number;
@@ -583,6 +618,8 @@ export type Op =
       pos?: "back";
       stackFilter?: TargetFilter;
       yellColor?: Color;
+      /** 通常効果の遅延アーカイブなど、必要枚数に満たない場合も可能な限りアーカイブする */
+      partial?: boolean;
       /** 肩代わり (yellArchiveSub) を断った付与サポート。同じ確認を繰り返さない */
       subSkipUids?: string[];
     }
@@ -679,8 +716,6 @@ export type Op =
       t: "archiveHoloPowerAny";
       min: number;
       max?: number;
-      /** 旧保存の逐次支払いから再開する場合、既に支払った枚数を保持する */
-      accumulate?: boolean;
       /** 手札アーカイブの置換として支払い、元能力のアーカイブ枚数へ合算する */
       forHandReplacement?: boolean;
     }
@@ -759,6 +794,7 @@ export type Op =
   | { t: "setHp"; target: StackTarget; value: number; filter?: TargetFilter }
   | {
       t: "archiveHand";
+      filter?: CardFilter;
       n: number;
       /** 任意コストの支払い。肩代わりを辞退しても最低枚数を満たす必要がある。 */
       requireFullPayment?: boolean;
@@ -910,6 +946,7 @@ export type Op =
   | { t: "continueTriggerAbilities"; abilities: TriggerAbility[] } // engine内部op: 同じプレイヤーの同時誘発能力を選択順に解決
   | { t: "finishPerformanceStep" } // engine内部op: 開始時能力を終えてから、アーツを使わず終了時能力へ進む
   | { t: "beginEndStep" } // engine内部op: パフォーマンス終了時能力の解決後にエンドステップを開始
+  | { t: "beginTurnEnd" } // engine内部op: エンドステップ開始時能力の解決後にターン終了時能力を収集
   | {
       t: "offerReactiveSkill";
       sp: boolean;
@@ -1148,7 +1185,13 @@ export type Op =
       /** このダメージに対して使用/辞退済みの置換効果ID */
       replacementDone?: string[];
     }
-  | { t: "optionalCost"; cost: Op[]; then: Op[]; label: string }
+  | {
+      t: "optionalCost";
+      cost: Op[];
+      then: Op[];
+      label: string;
+      mandatory?: true;
+    }
   // ---- engine内部op (パーサーは生成しない) ----
   | {
       t: "artDamage";
@@ -1161,6 +1204,8 @@ export type Op =
       artName: string;
       /** アーツでダウンさせた時、11.3.1.1の能力プールで解決する本文。 */
       downedOps?: Op[];
+      /** アーツのダウン時能力のターン回数制限 ([ターンにX回]) */
+      downedTimesPerTurn?: number;
       /** 与ダメージ時の自動能力。通常の使用時能力と同時に待機する。 */
       dealtOps?: Op[];
       /** リアクティブスキルの確認済みフラグ */
@@ -1182,11 +1227,11 @@ export type Op =
       supportUid?: string;
       grantedSupportAbility?: boolean;
     }
-  | { t: "selfSupportToHand" } // トリガー元の付与サポート自身を手札に戻す (アーカイブ済みでも可)
+  | { t: "selfSupportToHand" } // ステージ上のトリガー元の付与サポート自身を手札に戻す
   | { t: "selfSupportToDeckTop" } // トリガー元の付与サポート自身をデッキの上に戻す
   | { t: "selfSupportToDeckBottom" } // トリガー元の付与サポート自身をデッキの下に戻す
   | { t: "stageSupportToDeckBottom"; names: string[]; n: number } // ステージの指定サポートをデッキ下へ戻すコスト
-  | { t: "archiveSelfSupport" } // トリガー元の付与サポート自身をアーカイブする
+  | { t: "archiveSelfSupport"; asCost?: boolean } // トリガー元の付与サポート自身をアーカイブする
   | {
       t: "archiveRedirect";
       uid: string;
@@ -1221,7 +1266,7 @@ export interface DiceBranch {
     | { ne: number[] } // 「X以外」
     | { ge: number }
     | { le: number }
-    | { perValue: number }; // 「出た目の数Xにつき」: opsを floor(出た目/X) 回繰り返す
+    | { perValue: number }; // 「出た目の数Xにつき」: floor(出た目/X) を数量の倍率とする
   ops: Op[];
   /** 「出た回数1回につき」の数量効果。該当する出目の回数を集計して解決する。 */
   countBased?: boolean;
@@ -1353,6 +1398,8 @@ export interface DamageTakenMod {
 }
 
 export interface PassiveBonus {
+  requiresCollabForArt?: boolean;
+  extraLifeLoss?: number;
   yellAlias?: { from: Color; to: Color; requiresCond?: boolean };
   hpPlus: number;
   artPlus: number;
@@ -1499,6 +1546,22 @@ export interface GiftAura {
 }
 
 export interface GiftDef {
+  centerBatonDelta?: number;
+  artNoReduceIf?: Cond;
+  protectNonCenter?: {
+    positions: ("center" | "collab")[];
+    centerFilter: TargetFilter;
+  };
+  backLifeGuard?: { name: string; n: number };
+  immuneFromBuzz?: boolean;
+  recoverFromPower?: boolean;
+  handBloomIgnoreLevel?: { oshi: string; bloomLevel: "Debut" | "1st" };
+  drawOnArchivedSupport?: {
+    positions: ("center" | "collab")[];
+    tag: string;
+    timesPerTurn: number;
+  };
+  centerYellValue?: { name: string; color: Color; value: number };
   /** 「自分のギフト『名称』はターンにN回」: 同名の保持者全員で共有する。 */
   sharedUseLimit?: { name: string; n: number };
   selfBatonMods?: { delta: number; cond?: Cond }[];
@@ -1509,7 +1572,7 @@ export interface GiftDef {
   }[];
   healBonus?: { name: string; value: number; timesPerTurn: number };
   extraToolTag?: string;
-  noArtDamageAtLeast?: { n: number; cond: Cond };
+  noArtDamageAtLeast?: { n: number; max?: number; cond: Cond };
   triggers: TriggerDef[];
   /** このホロメンに付けられる付与型サポートの枚数上限 */
   supportLimits?: Partial<Record<"マスコット" | "ツール" | "ファン", number>>;
@@ -1533,6 +1596,8 @@ export interface GiftDef {
   }[];
   /** 条件付きの自身アーツコスト軽減 (「このホロメンのアーツに必要な{色/無色}-X」) */
   selfArtCostMods?: {
+    /** 特定のアーツ名に限定する場合のアーツ名 */
+    artName?: string;
     /** 特定色の必要枚数を減らす (未指定なら無色/総数から減らす) */
     color?: Color;
     delta: number;
@@ -1559,6 +1624,7 @@ export interface GiftDef {
   auras: GiftAura[];
   /** 味方への被ダメージ修正オーラ */
   damageAuras: {
+    oppTurnOnly?: boolean;
     delta: number;
     filter?: TargetFilter;
     /** 対象がこのポジションにいる時のみ */
@@ -1664,6 +1730,7 @@ export interface GiftDef {
     supportNames: string[];
     targetNames: string[];
     oppTurnOnly?: boolean;
+    positions?: ("center" | "collab")[];
   };
   /** 自分のステージの指定タグ持ち全員のアーツを使える */
   borrowArtsTag?: string;
@@ -1704,6 +1771,7 @@ export type OshiReactive =
     }
   | {
       when: "downedOpp";
+      artDamageOnly?: boolean;
       oppTurnOnly?: boolean;
       /** ダウンさせた自分のホロメンの条件 */
       filter?: TargetFilter;
@@ -1731,8 +1799,8 @@ export type OshiReactive =
   | {
       /** 相手のホロメンに特殊ダメージを与えた時 */
       when: "dealtSpecial";
-      /** 同時に特殊ダメージを与えた相手の人数。旧保存形式では1人。 */
-      targetCount?: number;
+      /** 同時に特殊ダメージを与えた相手の人数。 */
+      targetCount: number;
       ops: Op[];
     }
   | {
@@ -1760,7 +1828,7 @@ export type OshiReactive =
       ops: Op[];
     }
   | { when: "handArchiveByRedAbility" }
-  | { when: "selfEndStepStart"; extraCond: Cond; ops: Op[] }
+  | { when: "selfTurnEnd"; extraCond: Cond; ops: Op[] }
   | { when: "selfPerfStepEnd"; ops: Op[] };
 
 /** 条件付きで使える推しスキル (「(条件)の時に使える：効果」) */

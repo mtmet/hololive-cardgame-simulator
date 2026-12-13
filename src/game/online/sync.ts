@@ -115,6 +115,7 @@ export function createOnlineSync(options: {
     ws = socket;
 
     socket.onopen = () => {
+      if (disposed || ws !== socket) return;
       retryDelay = 1000;
       sendMessage({
         t: "join",
@@ -124,6 +125,7 @@ export function createOnlineSync(options: {
     };
 
     socket.onmessage = (event) => {
+      if (disposed || ws !== socket) return;
       let message: ServerMessage;
       try {
         message = JSON.parse(String(event.data)) as ServerMessage;
@@ -144,13 +146,26 @@ export function createOnlineSync(options: {
           confirmedRole = message.role;
         }
 
+        const wasGame = latestStateIsGame;
         if (message.state) {
           // 再接続時はサーバーの確定状態を常に正とする。
           // 切断中のローカル変更を押し返すと、他端末の更新を上書きし得る。
-          latestStateIsGame = !isMatchSetup(message.state);
-          options.onState(message.state);
+          if (isMatchSetup(message.state)) {
+            latestStateIsGame = false;
+            if (wasGame) {
+              // 切断中に相手がresetしてロビーへ戻っていた場合、旧対局の内部状態も初期化する。
+              desiredRole = null;
+              options.onReset(message.state);
+            } else {
+              options.onState(message.state);
+            }
+          } else {
+            latestStateIsGame = true;
+            options.onState(message.state);
+          }
         } else if (options.getState()) {
           latestStateIsGame = false;
+          desiredRole = null;
           options.onReset(null);
         } else {
           latestStateIsGame = false;
@@ -174,12 +189,16 @@ export function createOnlineSync(options: {
           resumeToken = null;
           saveResumeToken(options.room, null);
         }
-        // 同じ画面内で猶予切れになった場合は、空いていれば以前の席を再要求する。
+        // 観戦は募集開始前から再開できる。プレイヤーの空席を再要求するのは対局中のみ。
         if (message.role === null && desiredRole !== null) {
-          const reclaimRole: OnlineClaimRole =
-            typeof desiredRole === "number" ? "player" : desiredRole;
-          desiredRole = reclaimRole;
-          sendMessage({ t: "claim", role: reclaimRole });
+          if (desiredRole === "spectator" || latestStateIsGame) {
+            const reclaimRole: OnlineClaimRole =
+              typeof desiredRole === "number" ? "player" : desiredRole;
+            desiredRole = reclaimRole;
+            sendMessage({ t: "claim", role: reclaimRole });
+          } else {
+            desiredRole = null;
+          }
         }
         return;
       }

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" fill="none">
+  <defs>
+    <linearGradient id="ray" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ecffff" stop-opacity=".85"/><stop offset="1" stop-color="#b7edff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sweep">
+      <stop stop-color="#72faff" stop-opacity="0"/><stop offset=".54" stop-color="#85faff"/><stop offset="1" stop-color="#ffd3ff"/>
+    </linearGradient>
+    <pattern id="dots" width="9" height="9" patternUnits="userSpaceOnUse"><circle r="1.15" cx="3" cy="3" fill="#c4f8ff" opacity=".4"/></pattern>
+    <path id="spark" fill="currentColor" d="M0-12Q1-1 10 0 1 1 0 12-1 1-10 0-1-1 0-12"/>
+    <path id="bar" d="M0 0h6l-3 14h-6z" fill="currentColor"/>
+  </defs>
+  <path d="M724-10 600 382 893 374 760-10M1032-10 786 376 1005 385 1074-10M1190-10 939 344 1175 330 1210-10" fill="url(#ray)" opacity=".25"/>
+  <path d="M0 0h142L0 186zm1200 133L962 400h238z" fill="url(#dots)" opacity=".4"/>
+  <g stroke="url(#sweep)">
+    <path d="M421 426Q780 279 1212 61M386 447 1230 78M301 416 1256 182" opacity=".45"/>
+    <path d="M460 450 1230 98" stroke-width="8" opacity=".23"/>
+    <path d="M380 422 1243 204" stroke-width="2" opacity=".72"/>
+    <path d="M1030 420 1250 314M448 128 767-22" opacity=".5"/>
+    <path d="m507 134 285-143" stroke-width="6" opacity=".32"/>
+    <ellipse cx="915" cy="228" rx="368" ry="101" transform="rotate(-15 915 228)" opacity=".63"/>
+    <ellipse cx="915" cy="223" rx="390" ry="112" transform="rotate(-15 915 223)" opacity=".42"/>
+  </g>
+  <g color="#89ffff">
+    <use href="#spark" x="577" y="236"/><use href="#spark" x="757" y="40"/><use href="#spark" x="1144" y="291"/>
+    <use href="#bar" transform="translate(581 82) rotate(47)"/><use href="#bar" transform="translate(1099 365) rotate(-22)"/>
+    <use href="#bar" transform="translate(480 358) rotate(44) scale(1.4 .35)"/>
+  </g>
+  <g color="#ffb0f7">
+    <use href="#spark" x="1129" y="77"/><use href="#spark" x="633" y="337"/>
+    <use href="#bar" transform="translate(515 213) rotate(53)"/><use href="#bar" transform="translate(1152 120) rotate(42) scale(1.3)"/>
+    <use href="#bar" transform="translate(802 361) rotate(12)"/>
+  </g>
+  <g fill="#fff">
+    <circle cx="600" cy="186" r="2"/><circle cx="548" cy="272" r="1.6"/><circle cx="472" cy="70" r="2"/>
+    <circle cx="702" cy="54" r="2.5"/><circle cx="952" cy="365" r="1.7"/><circle cx="1157" cy="333" r="2.2"/>
+    <circle cx="1050" cy="34" r="2"/><circle cx="812" cy="315" r="2"/><circle cx="571" cy="138" r="1.4"/>
+  </g>
+</svg>

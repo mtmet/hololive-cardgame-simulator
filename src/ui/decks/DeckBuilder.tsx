@@ -18,9 +18,12 @@ import {
   yellCards,
 } from "../../data/loader";
 import type { BloomLevel, Card, Color, SupportType } from "../../data/types";
-import { validateDeck } from "../../game/decks/rules";
+import { mainDeckCopyLimit, validateDeck } from "../../game/decks/rules";
 import type { DeckArtworkSelection, DeckList } from "../../game/types";
-import { CardDescription } from "../cards/CardDescription";
+import {
+  ArtworkPreviewDialog,
+  CardPreviewContent,
+} from "../cards/ArtworkPreviewDialog";
 import { Brand, Icon } from "../common/Brand";
 import { CardPreviewButton } from "../cards/CardPreviewButton";
 import { CardView } from "../cards/CardView";
@@ -83,6 +86,15 @@ export function DeckBuilder({
   const [mobilePane, setMobilePane] = useState<"cards" | "deck">("cards");
   const [previewCardId, setPreviewCardId] = useState<string | null>(null);
   const [previewClosing, setPreviewClosing] = useState(false);
+
+  function switchCardTab(next: typeof tab) {
+    if (next === tab) return;
+    setTab(next);
+    setQuery("");
+    setColorFilter("");
+    setBloomFilter("");
+    setSupportTypeFilter("");
+  }
 
   const mainTotal = Object.values(main).reduce((a, b) => a + b, 0);
   const cheerTotal = Object.values(cheer).reduce((a, b) => a + b, 0);
@@ -194,7 +206,7 @@ export function DeckBuilder({
     if (c.cardType === "oshi") return true;
     if (c.cardType === "yell") return cheerTotal < 20;
     const cur = main[id] ?? 0;
-    const limit = c.cardType === "holomen" && c.unlimitedCopies ? 50 : 4;
+    const limit = Math.min(50, mainDeckCopyLimit(id));
     return cur < limit && mainTotal < 50;
   };
 
@@ -321,6 +333,10 @@ export function DeckBuilder({
         </label>
         <div className="db-metrics" aria-live="polite">
           <div className={`db-metric${mainTotal === 50 ? " complete" : ""}`}>
+            <i
+              aria-hidden="true"
+              style={{ transform: `scaleX(${Math.min(1, mainTotal / 50)})` }}
+            />
             <span>メイン</span>
             <strong>
               {mainTotal}
@@ -328,6 +344,10 @@ export function DeckBuilder({
             </strong>
           </div>
           <div className={`db-metric${cheerTotal === 20 ? " complete" : ""}`}>
+            <i
+              aria-hidden="true"
+              style={{ transform: `scaleX(${Math.min(1, cheerTotal / 20)})` }}
+            />
             <span>エール</span>
             <strong>
               {cheerTotal}
@@ -418,7 +438,7 @@ export function DeckBuilder({
                   role="tab"
                   aria-selected={tab === t}
                   className={tab === t ? "active" : ""}
-                  onClick={() => setTab(t)}
+                  onClick={() => switchCardTab(t)}
                 >
                   {t === "oshi"
                     ? "推し"
@@ -700,7 +720,7 @@ export function DeckBuilder({
             setPreviewClosing(false);
           }}
         >
-          <DeckCardPreviewContent
+          <CardPreviewContent
             cardId={previewCardId}
             titleId="db-card-preview-title"
             onClose={closePreview}
@@ -830,83 +850,6 @@ function deckArtworkRows(
         : [];
     });
   });
-}
-
-function DeckCardPreviewContent({
-  cardId,
-  artworkKey,
-  titleId,
-  onClose,
-}: {
-  cardId: string;
-  artworkKey?: string;
-  titleId: string;
-  onClose: () => void;
-}) {
-  const card = getCard(cardId);
-  return (
-    <div className="db-card-preview-dialog card-preview-dialog-with-details">
-      <button
-        type="button"
-        className="db-card-preview-close"
-        aria-label="拡大表示を閉じる"
-        onClick={onClose}
-        data-modal-initial-focus
-      >
-        <span aria-hidden="true" />
-      </button>
-      <div className="card-preview-body">
-        <CardView
-          cardId={cardId}
-          artworkKey={artworkKey}
-          size="lg"
-          className="db-card-preview-card"
-        />
-        <div className="card-preview-details">
-          <CardDescription card={card} artworkKey={artworkKey} showRarity />
-        </div>
-      </div>
-      <div className="db-card-preview-meta">
-        <strong id={titleId}>{card.name}</strong>
-        <span>{cardId}</span>
-      </div>
-    </div>
-  );
-}
-
-function ArtworkPreviewDialog({
-  cardId,
-  artworkKey,
-  onClose,
-}: {
-  cardId: string;
-  artworkKey: string;
-  onClose: () => void;
-}) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  useModalFocus(dialogRef, { onEscape: onClose });
-  return (
-    <dialog
-      ref={dialogRef}
-      className="db-card-preview db-artwork-preview"
-      aria-labelledby="db-artwork-preview-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <DeckCardPreviewContent
-        cardId={cardId}
-        artworkKey={artworkKey}
-        titleId="db-artwork-preview-title"
-        onClose={onClose}
-      />
-    </dialog>
-  );
 }
 
 function ArtworkPickerDialog({

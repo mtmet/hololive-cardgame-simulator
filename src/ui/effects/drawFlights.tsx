@@ -26,7 +26,6 @@ export type DrawFlight = {
   duration: number;
   delay: number;
   removeDelay: number;
-  holdAtDestination: boolean;
 };
 
 /**
@@ -39,29 +38,25 @@ export function deckFlightGeometry(
   targetRect: DOMRect | undefined,
   own: boolean,
 ): DeckFlightGeometry {
-  const width = Math.max(
-    58,
-    Math.min(targetRect?.width || Number(sourceRect.width) || 78, 78),
-  );
-  const height = width * (109 / 78);
+  const width =
+    targetRect?.width || Math.max(58, Math.min(sourceRect.width || 78, 78));
+  const height = targetRect?.height || width * (109 / 78);
   const deckX = sourceRect.left + sourceRect.width / 2 - width / 2;
   const deckY = sourceRect.top + sourceRect.height / 2 - height / 2;
   const rawHandX = own
-    ? (targetRect?.left ?? window.innerWidth / 2 - width / 2)
+    ? window.innerWidth / 2 - width / 2
     : (boardRect?.left ?? 0) +
       (boardRect?.width ?? window.innerWidth) / 2 -
       width / 2;
   const rawHandY = own
-    ? (targetRect?.top ?? window.innerHeight - height - 24)
+    ? window.innerHeight - height - 24
     : Math.max(66, (boardRect?.top ?? 120) - height * 0.36);
-  const handX = Math.min(
-    Math.max(10, rawHandX),
-    window.innerWidth - width - 10,
-  );
-  const handY = Math.min(
-    Math.max(58, rawHandY),
-    window.innerHeight - height - 10,
-  );
+  const handX =
+    targetRect?.left ??
+    Math.min(Math.max(10, rawHandX), window.innerWidth - width - 10);
+  const handY =
+    targetRect?.top ??
+    Math.min(Math.max(58, rawHandY), window.innerHeight - height - 10);
   const controlY = Math.max(
     92,
     Math.min(deckY, handY) -
@@ -79,6 +74,9 @@ export function DrawAnimationLayer({ flights }: { flights: DrawFlight[] }) {
         return (
           <div
             key={flight.id}
+            data-flight-player={flight.player}
+            data-flight-kind={flight.kind}
+            data-flight-uid={flight.uid}
             className={`draw-fx-flight${flight.own ? " is-own" : " is-opponent"}${returning ? " is-return" : ""}`}
             style={
               {
@@ -93,7 +91,6 @@ export function DrawAnimationLayer({ flights }: { flights: DrawFlight[] }) {
                 "--draw-duration": `${flight.duration}ms`,
                 "--draw-delay": `${flight.delay}ms`,
                 "--draw-start-opacity": returning ? "1" : "0",
-                "--draw-end-opacity": flight.holdAtDestination ? "1" : "0",
               } as CSSProperties
             }
           >

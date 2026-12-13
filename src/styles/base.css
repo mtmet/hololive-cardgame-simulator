@@ -9,6 +9,7 @@
   --card-md-width: 78px;
   --card-md-height: 109px;
   --stack-yell-gap: 4px;
+  --yell-dot-size: 12px;
 }
 
 body {

@@ -1,17 +1,12 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { logEntriesAfter } from "../../game/engine/logging";
+import { useAnimationClock } from "./animationClock";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { cardImageUrl, getCard } from "../../data/loader";
 import * as E from "../../game/engine";
 import type { GameState, LogEntry, PlayerId } from "../../game/types";
 
-type CombatKind = "art" | "special";
+type CombatKind = "art" | "special" | "down";
 type CombatMode = "attack" | "impact";
-type CombatSlot = "center" | "collab" | "back";
 
 type StoredRect = {
   left: number;
@@ -23,7 +18,6 @@ type StoredRect = {
 type CombatStackState = {
   id: number;
   player: PlayerId;
-  slot: CombatSlot;
   topUid: string;
   cardId?: string;
   artworkKey?: string;
@@ -33,6 +27,7 @@ type CombatStackState = {
   remainingHp: number;
   usedArts: boolean;
   resting: boolean;
+  downResolving: boolean;
 };
 
 type ArtDeclaration = {
@@ -41,7 +36,6 @@ type ArtDeclaration = {
   sourceName: string;
   artName: string;
   targetName: string;
-  targetSlot?: CombatSlot;
 };
 
 type ArtDamageLog = {
@@ -110,16 +104,7 @@ const COMBAT_EFFECT_DURATION = 1180;
 function combatSnapshot(game: GameState): CombatStackState[] {
   return ([0, 1] as const).flatMap((player) => {
     const state = game.players[player];
-    const entries = [
-      ...(state.center
-        ? [{ stack: state.center, slot: "center" as const }]
-        : []),
-      ...(state.collab
-        ? [{ stack: state.collab, slot: "collab" as const }]
-        : []),
-      ...state.back.map((stack) => ({ stack, slot: "back" as const })),
-    ];
-    return entries.map(({ stack, slot }) => {
+    return E.allStacks(state).map(({ stack, pos }) => {
       const topUid = stack.cards[0];
       const cardId = game.uidToCard[topUid];
       const card =
@@ -130,16 +115,16 @@ function combatSnapshot(game: GameState): CombatStackState[] {
       return {
         id: stack.id,
         player,
-        slot,
         topUid,
-        cardId,
-        artworkKey: game.uidToArtwork?.[topUid],
-        name: card?.name ?? "裏向きカード",
+        cardId: card?.id,
+        artworkKey: game.uidToArtwork[topUid],
+        name: `${E.posLabel(pos)}の${card?.name ?? "裏向きカード"}`,
         damage: stack.damage,
         maxHp,
         remainingHp: Math.max(0, maxHp - stack.damage),
         usedArts: stack.usedArtsThisTurn,
         resting: stack.resting,
+        downResolving: !!stack.downResolving,
       };
     });
   });
@@ -189,44 +174,20 @@ export function parseCombatLogs(logs: LogEntry[]) {
       return;
     }
 
-    const initial =
-      /^(.+)のアーツ「([^」]+)」→ (センター|コラボ|バック)の(.+)$/.exec(
-        entry.text,
-      );
-    if (initial) {
+    const declaration =
+      /^(.+)のアーツ「(.+)」(?:→ |をもう1回使います → )(.+)$/.exec(entry.text);
+    if (declaration) {
       declarations.push({
         logIndex,
         player: entry.player,
-        sourceName: initial[1],
-        artName: initial[2],
-        targetSlot:
-          initial[3] === "センター"
-            ? "center"
-            : initial[3] === "コラボ"
-              ? "collab"
-              : "back",
-        targetName: initial[4],
+        sourceName: declaration[1],
+        artName: declaration[2],
+        targetName: declaration[3],
       });
       return;
     }
 
-    const repeat = /^(.+)のアーツ「([^」]+)」をもう1回使います → (.+)$/.exec(
-      entry.text,
-    );
-    if (repeat) {
-      declarations.push({
-        logIndex,
-        player: entry.player,
-        sourceName: repeat[1],
-        artName: repeat[2],
-        targetName: repeat[3],
-      });
-      return;
-    }
-
-    const artDamage = /^アーツ「([^」]+)」で(.+)に(\d+)ダメージ/.exec(
-      entry.text,
-    );
+    const artDamage = /^アーツ「(.+)」で(.+)に(\d+)ダメージ/.exec(entry.text);
     if (artDamage) {
       artDamages.push({
         logIndex,
@@ -335,7 +296,6 @@ function findTargetStack(
   player: PlayerId,
   previous: CombatStackState[],
   current: CombatStackState[],
-  slot?: CombatSlot,
 ): CombatStackState | undefined {
   const previousById = new Map(previous.map((stack) => [stack.id, stack]));
   const currentById = new Map(current.map((stack) => [stack.id, stack]));
@@ -347,7 +307,6 @@ function findTargetStack(
       const before = previousById.get(stack.id);
       const after = currentById.get(stack.id);
       return (
-        (slot && stack.slot === slot ? 8 : 0) +
         (before && after && after.damage > before.damage ? 6 : 0) +
         (before && !after ? 4 : 0) +
         (after ? 2 : 0)
@@ -358,18 +317,18 @@ function findTargetStack(
 }
 
 export function useCombatAnimations(game: GameState) {
+  const clock = useAnimationClock();
   const [effects, setEffects] = useState<CombatEffect[]>([]);
   const previousSnapshotRef = useRef<CombatStackState[] | null>(null);
   const previousRectsRef = useRef<Map<number, StoredRect>>(new Map());
   const previousLogIdRef = useRef(game.log.at(-1)?.id ?? 0);
   const activeArtRef = useRef<ActiveArt | null>(null);
-  const timersRef = useRef<number[]>([]);
 
   useLayoutEffect(() => {
     const previous = previousSnapshotRef.current;
     const previousRects = previousRectsRef.current;
     const previousLogId = previousLogIdRef.current;
-    const newLogs = game.log.filter((entry) => entry.id > previousLogId);
+    const newLogs = logEntriesAfter(game.log, previousLogId);
     const current = combatSnapshot(game);
     const currentRects = captureCombatRects();
     previousSnapshotRef.current = current;
@@ -379,7 +338,6 @@ export function useCombatAnimations(game: GameState) {
     const shouldClearActiveArt = game.step !== "performance";
     if (
       !previous ||
-      newLogs.length === 0 ||
       window.matchMedia("(prefers-reduced-motion: reduce)").matches
     ) {
       if (shouldClearActiveArt) activeArtRef.current = null;
@@ -393,16 +351,6 @@ export function useCombatAnimations(game: GameState) {
       artBlocks,
       specialBlocks,
     } = parseCombatLogs(newLogs);
-    if (
-      declarations.length === 0 &&
-      artDamages.length === 0 &&
-      specialDamages.length === 0 &&
-      artBlocks.length === 0 &&
-      specialBlocks.length === 0
-    ) {
-      if (shouldClearActiveArt) activeArtRef.current = null;
-      return;
-    }
 
     const nextEffects: CombatEffect[] = [];
     const consumedArtDamageLogs = new Set<number>();
@@ -430,7 +378,7 @@ export function useCombatAnimations(game: GameState) {
       if (!target) return;
       const targetRect = rectFor(target.id);
       if (!targetRect) return;
-      nextEffects.push({
+      const effect: CombatEffect = {
         id: `${game.rev}-${kind}-${target.id}-${effectIndex}`,
         kind,
         mode,
@@ -441,17 +389,14 @@ export function useCombatAnimations(game: GameState) {
           sourceStackId === undefined ? undefined : rectFor(sourceStackId),
         target: targetRect,
         targetStackId: target.id,
-        targetCardImage: current.some((stack) => stack.id === target.id)
-          ? undefined
-          : target.cardId
-            ? (cardImageUrl(target.cardId, target.artworkKey) ?? undefined)
-            : undefined,
         targetResting: target.resting,
         targetMaxHp: target.maxHp,
         targetRemainingHp: target.remainingHp,
         delay: effectIndex * 105,
-      });
+      };
+      nextEffects.push(effect);
       effectIndex++;
+      return effect;
     };
 
     declarations.forEach((declaration, declarationIndex) => {
@@ -488,7 +433,6 @@ export function useCombatAnimations(game: GameState) {
         other(declaration.player),
         previous,
         current,
-        declaration.targetSlot,
       );
 
       if (source)
@@ -535,7 +479,6 @@ export function useCombatAnimations(game: GameState) {
             other(block.attacker),
             previous,
             current,
-            declaration.targetSlot,
           ) ??
           declaredTarget;
         pushEffect({
@@ -654,28 +597,42 @@ export function useCombatAnimations(game: GameState) {
       });
     });
 
+    // ダウン時能力の選択を挟むと、被ダメージと実際の退場は別の盤面更新になる。
+    const lastHit = new Map(
+      nextEffects.map((effect) => [effect.targetStackId, effect]),
+    );
+    for (const target of previous) {
+      if (!target.cardId || current.some((stack) => stack.id === target.id))
+        continue;
+      const departed = game.lastKnownHolomen?.[target.id]?.stack;
+      if (!departed?.downResolving && !target.downResolving) continue;
+      const effect =
+        lastHit.get(target.id) ??
+        pushEffect({
+          kind: "down",
+          mode: "impact",
+          name: "DOWN",
+          target,
+        });
+      if (effect) {
+        effect.targetCardImage = cardImageUrl(target.cardId, target.artworkKey);
+        effect.targetRemainingHp = Math.max(
+          0,
+          target.maxHp - (departed?.damage ?? target.damage),
+        );
+      }
+    }
     if (shouldClearActiveArt) activeArtRef.current = null;
     if (nextEffects.length === 0) return;
     setEffects((currentEffects) => [...currentEffects, ...nextEffects]);
     for (const effect of nextEffects) {
-      const timer = window.setTimeout(() => {
-        timersRef.current = timersRef.current.filter(
-          (currentTimer) => currentTimer !== timer,
-        );
+      clock.after(() => {
         setEffects((currentEffects) =>
           currentEffects.filter((item) => item.id !== effect.id),
         );
       }, COMBAT_EFFECT_DURATION + effect.delay);
-      timersRef.current.push(timer);
     }
-  }, [game]);
-
-  useEffect(
-    () => () => {
-      for (const timer of timersRef.current) window.clearTimeout(timer);
-    },
-    [],
-  );
+  }, [game, clock]);
 
   return effects;
 }

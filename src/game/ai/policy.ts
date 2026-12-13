@@ -1,10 +1,11 @@
 // ============================================================
 // CPUの意思決定 (難易度別ディスパッチ)
 // 候補の「順序付け」だけを行い、合法性の最終確認はdriverが行う。
-// - easy:   等確率 (フルゲームfuzzにも使う)
+// - easy:   配置と攻撃を優先し、対象はランダム
 // - normal: ルールベース (探索・評価関数なし)
 // - hard:   評価関数 (determinize + 1手読み)
-// - expert: 情報集合モンテカルロ木探索 (PUCT + プレイアウト)
+// - expert: 候補を段階的に選抜する情報集合モンテカルロ木探索
+// - master: 準備を含む詰め、学習済み評価、複数ターンの比較探索
 // ============================================================
 import { applyGameAction, type GameAction } from "../actions";
 import type { GameState, PlayerId } from "../types";
@@ -12,7 +13,7 @@ import { determinize } from "./determinize";
 import { evaluate } from "./heuristics";
 import { orderHeuristic, PASS_TYPES, rolloutPrompts } from "./heuristicPolicy";
 import type { CandidateMove } from "./legalMoves";
-import { orderMcts } from "./mcts";
+import { orderExpert } from "./expert";
 import { orderMaster } from "./master";
 import { shuffledBy, type AiOptions } from "./types";
 
@@ -38,28 +39,34 @@ export function orderCandidates(
     case "master":
       return orderMaster(getView(), seat, candidates, options);
     case "easy":
-      return orderRandom(candidates, options.rng);
+      return orderEasy(candidates, options.rng);
     case "normal":
       return orderHeuristic(getView(), seat, candidates, options.rng);
     case "hard":
       return orderEvaluated(getView(), seat, candidates, options);
     case "expert":
-      // 1手読みの1次評価は挟まず、ルールベース順位を事前確率として
-      // 木探索へ直接渡す (順位付けは探索の統計が決める)。
-      return orderMcts(getView(), seat, candidates, options);
+      return orderExpert(getView(), seat, candidates, options);
   }
 }
 
-function orderRandom(
+function orderEasy(
   candidates: readonly CandidateMove[],
   rng: () => number,
 ): CandidateMove[] {
-  const shuffled = shuffledBy(candidates, rng);
-  const active = shuffled.filter((c) => !PASS_TYPES.has(c.action.type));
-  const passes = shuffled.filter((c) => PASS_TYPES.has(c.action.type));
-  // 8割は盤面アクションを優先し、2割でステップを進める (進行性と網羅性の両立)
-  if (active.length > 0 && rng() >= 0.2) return [...active, ...passes];
-  return [...passes, ...active];
+  // 同じ優先度では一様に選ぶ。効果の対象やエールの配分もここで決まる。
+  const priority = ({ action }: CandidateMove) => {
+    switch (action.type) {
+      case "resolvePlaceBackOne":
+      case "playHolomen":
+      case "useArts":
+        return 0;
+      case "endTurn":
+        return 2;
+      default:
+        return 1;
+    }
+  };
+  return shuffledBy(candidates, rng).sort((a, b) => priority(a) - priority(b));
 }
 
 // ------------------------------------------------------------
@@ -81,8 +88,7 @@ const EVAL_SEARCH = {
  * hard: 候補手をdeterminizeした状態のクローンへ試行適用し、適用後の
  * 盤面評価 (evaluate) のサンプル平均で採点して並べ替える。
  * - 探索対象はルールベース順位の上位だけに絞る (性能制御)。残りは順位のまま
- *   後置し、driverの検証で先頭が不合法だった場合のフォールバックとして
- *   機能させる
+ *   後置する。driverはこの順に候補の合法性を確認して着手する。
  * - 真の状態は一切参照しない (情報公平性)。1サンプル内は同じdeterminize
  *   結果を全候補で共有し、候補間の比較条件を揃える
  * - パス (goPerformance/endTurn) は探索で採点しない。endTurnの適用結果には

@@ -9,103 +9,109 @@
 //   中身の多重集合は既知・配置順だけが未知なので、プールを
 //   シャッフルして再配置する。入力中の選択候補や付与待ちのカードは、
 //   その領域から移すと選択が不正になるため所在・順序を保持する
-// - 相手の非公開uid: 識別子ごと不明なので、相手の公開領域
-//   (ステージ・アーカイブ) から推定したカードプールでプレース
-//   ホルダを割り当てる。エンジンが cardOf で参照しても落ちない
-//   ことが目的で、評価関数は枚数しか見ないため精度は問わない
+// - 相手の非公開領域には、使用デッキから公開済みカードを除いた残りを割り当てる。
 // ============================================================
-import { getCard, holomenCards, yellCards } from "../../data/loader";
-import type { DeckList, GameState, PlayerId, PlayerState } from "../types";
-import { inferOpponentDeck, publicOpponentCards } from "./inference";
+import { getCard } from "../../data/loader";
+import type { DeckList, GameState, HolomenStack, PlayerId } from "../types";
+import { remainingOpponentCards } from "./inference";
 import { shuffledBy } from "./types";
 
-/** 複数領域のuidをまとめてシャッフルし、同じ枚数ずつ再配置する */
-function redealAcross(
-  zones: string[][],
-  rng: () => number,
-  fixed: ReadonlySet<string>,
-): void {
+const isDebutHolomen = (cardId: string) => {
+  const c = getCard(cardId);
+  return c.cardType === "holomen" && c.bloomLevel === "Debut";
+};
+const isSetupBackHolomen = (cardId: string) => {
+  const c = getCard(cardId);
+  return (
+    c.cardType === "holomen" &&
+    (c.bloomLevel === "Debut" || c.bloomLevel === "Spot")
+  );
+};
+const isAnyHolomen = (cardId: string) => getCard(cardId).cardType === "holomen";
+const isSupportCard = (cardId: string) => getCard(cardId).cardType === "support";
+
+function takeMatching<T>(
+  pool: T[],
+  predicates: readonly ((item: T) => boolean)[],
+): T | undefined {
+  for (const predicate of predicates) {
+    const idx = pool.findIndex(predicate);
+    if (idx >= 0) return pool.splice(idx, 1)[0];
+  }
+  return pool.shift();
+}
+
+/** 視点マスクが不透明にした位置だけを混ぜ、公開・閲覧中のカードは元の位置に保つ。 */
+function redealAcross(zones: string[][], rng: () => number): void {
+  const isHidden = (uid: string) => uid.startsWith("hidden:");
   const pool = shuffledBy(
-    zones.flatMap((zone) => zone.filter((uid) => !fixed.has(uid))),
+    zones.flatMap((zone) => zone.filter(isHidden)),
     rng,
   );
   let offset = 0;
   for (const zone of zones) {
     for (let i = 0; i < zone.length; i++)
-      if (!fixed.has(zone[i])) zone[i] = pool[offset++];
+      if (isHidden(zone[i])) zone[i] = pool[offset++];
   }
 }
 
-/** 相手の公開領域から、隠しカードの識別子プールを推定する */
-function guessPools(
+/**
+ * 自分の裏向きステージ(準備中)を含む非公開メインプールを再構成する。
+ * センターにはDebut、バック/コラボにはDebut/Spot、サポート枠にはサポートを
+ * 割り当てて盤面不変条件を保ちつつ、残りを山札・ホロパワーへ配置する。
+ */
+function redealSelfMainWithFaceDown(
   det: GameState,
-  opp: PlayerState,
-): { mainPool: string[]; yellPool: string[] } {
-  const mainPool: string[] = [];
-  const yellPool: string[] = [];
-  const collect = (uid: string) => {
-    const cardId = det.uidToCard[uid];
-    if (!cardId) return;
-    (getCard(cardId).cardType === "yell" ? yellPool : mainPool).push(cardId);
-  };
-  for (const uid of opp.archive) collect(uid);
-  for (const uid of opp.resolvingSupports ?? []) collect(uid);
-  for (const stack of [opp.center, opp.collab, ...opp.back]) {
-    if (!stack) continue;
-    for (const uid of [...stack.cards, ...stack.supports, ...stack.yells])
-      collect(uid);
+  seat: PlayerId,
+  faceDownStacks: { stack: HolomenStack; isCenter: boolean }[],
+  rng: () => number,
+): void {
+  const self = det.players[seat];
+  const isHidden = (uid: string) => uid.startsWith("hidden:");
+  const allHiddenUids: string[] = [];
+  for (const zone of [
+    self.deck,
+    self.holoPower,
+    ...faceDownStacks.flatMap(({ stack }) => [stack.cards, stack.supports]),
+  ]) {
+    for (const uid of zone) if (isHidden(uid)) allHiddenUids.push(uid);
   }
-  // 公開領域が空でも割り当てられるよう、カードDBから補充する
-  if (mainPool.length === 0)
-    mainPool.push(
-      ...holomenCards
-        .filter((card) => card.bloomLevel === "Debut")
-        .slice(0, 4)
-        .map((card) => card.id),
-    );
-  if (yellPool.length === 0)
-    yellPool.push(...yellCards.slice(0, 6).map((card) => card.id));
-  return { mainPool, yellPool };
-}
-
-function expanded(counts: Readonly<Record<string, number>>): string[] {
-  return Object.entries(counts).flatMap(([cardId, count]) =>
-    Array.from({ length: count }, () => cardId),
+  const pool = shuffledBy(
+    allHiddenUids.map((uid) => ({
+      cardId: det.uidToCard[uid],
+      artwork: det.uidToArtwork[uid],
+    })),
+    rng,
   );
-}
-
-function subtractPublished(
-  cards: readonly string[],
-  published: ReadonlyMap<string, number>,
-): string[] {
-  const remaining = new Map(published);
-  return cards.filter((cardId) => {
-    const count = remaining.get(cardId) ?? 0;
-    if (count <= 0) return true;
-    remaining.set(cardId, count - 1);
-    return false;
-  });
-}
-
-function inferredPools(
-  det: GameState,
-  oppSeat: PlayerId,
-  deck: DeckList,
-): { mainPool: string[]; yellPool: string[] } {
-  const published = publicOpponentCards(det, oppSeat);
-  const mainPool = subtractPublished(expanded(deck.main), published.main);
-
-  // 公開情報はエールの色まででよいため、同色カードから順に差し引く。
-  const remainingColors = new Map(published.cheerColors);
-  const yellPool = expanded(deck.cheer).filter((cardId) => {
-    const card = getCard(cardId);
-    if (card.cardType !== "yell") return false;
-    const count = remainingColors.get(card.color) ?? 0;
-    if (count <= 0) return true;
-    remainingColors.set(card.color, count - 1);
-    return false;
-  });
-  return { mainPool, yellPool };
+  const assignEntry = (
+    uid: string,
+    predicates: readonly ((cardId: string) => boolean)[],
+  ) => {
+    const picked = takeMatching(
+      pool,
+      predicates.map(
+        (fn) => (entry: { cardId: string | undefined; artwork: string | undefined }) =>
+          entry.cardId !== undefined && fn(entry.cardId),
+      ),
+    );
+    if (!picked) return;
+    if (picked.cardId !== undefined) det.uidToCard[uid] = picked.cardId;
+    else delete det.uidToCard[uid];
+    if (picked.artwork !== undefined) det.uidToArtwork[uid] = picked.artwork;
+    else delete det.uidToArtwork[uid];
+  };
+  for (const { stack, isCenter } of faceDownStacks) {
+    const cardPredicates = isCenter
+      ? [isDebutHolomen, isAnyHolomen]
+      : [isSetupBackHolomen, isAnyHolomen];
+    for (const uid of stack.cards)
+      if (isHidden(uid)) assignEntry(uid, cardPredicates);
+    for (const uid of stack.supports)
+      if (isHidden(uid)) assignEntry(uid, [isSupportCard]);
+  }
+  for (const zone of [self.deck, self.holoPower]) {
+    for (const uid of zone) if (isHidden(uid)) assignEntry(uid, []);
+  }
 }
 
 /**
@@ -117,59 +123,79 @@ export function determinize(
   view: GameState,
   seat: PlayerId,
   rng: () => number,
-  opponentDeck: DeckList | null = null,
+  opponentDeck: DeckList | undefined,
 ): GameState {
+  if (!opponentDeck) throw new Error("CPUの探索に相手デッキが必要です。");
   const det = structuredClone(view);
   const self = det.players[seat];
   const opp = det.players[(1 - seat) as PlayerId];
 
-  // 自分が現在選択・送付しているカードは観測済み。入力の前提を維持する。
-  const fixed = new Set<string>();
-  for (const prompt of det.prompts) {
-    if (prompt.player !== seat) continue;
-    if (prompt.type === "effectPickCard")
-      for (const uid of prompt.uids) fixed.add(uid);
-    else if (prompt.type === "effectAttach") fixed.add(prompt.uid);
-    else if (prompt.type === "cheerAssign") fixed.add(prompt.yellUid);
+  const selfFaceDown = [
+    ...(self.center?.faceDown
+      ? [{ stack: self.center, isCenter: true }]
+      : []),
+    ...(self.collab?.faceDown
+      ? [{ stack: self.collab, isCenter: false }]
+      : []),
+    ...self.back
+      .filter((st) => st.faceDown)
+      .map((stack) => ({ stack, isCenter: false })),
+  ];
+  if (selfFaceDown.length > 0) {
+    redealSelfMainWithFaceDown(det, seat, selfFaceDown, rng);
+    redealAcross(
+      [self.life, self.cheerDeck, ...selfFaceDown.map(({ stack }) => stack.yells)],
+      rng,
+    );
+  } else {
+    redealAcross([self.deck, self.holoPower], rng);
+    redealAcross([self.life, self.cheerDeck], rng);
   }
-  // 自分: 順序・所在だけが非公開のプールを混ぜ直す
-  redealAcross([self.deck, self.holoPower], rng, fixed);
-  redealAcross([self.life, self.cheerDeck], rng, fixed);
 
-  // 相手: 識別子が消されたuidへプレースホルダを割り当てる
-  const fallback = guessPools(det, opp);
-  const inferred = inferOpponentDeck(det, (1 - seat) as PlayerId, opponentDeck);
-  const exact = inferred
-    ? inferredPools(det, (1 - seat) as PlayerId, inferred)
-    : null;
-  const mainPool = shuffledBy(exact?.mainPool ?? [], rng);
-  const yellPool = shuffledBy(exact?.yellPool ?? [], rng);
-  let mainOffset = 0;
-  let yellOffset = 0;
-  const assign = (
+  const remaining = remainingOpponentCards(
+    det,
+    (1 - seat) as PlayerId,
+    opponentDeck,
+  );
+  const mainPool = shuffledBy(remaining.main, rng);
+  const cheer = shuffledBy(remaining.cheer, rng).values();
+  const assignMainMatching = (
     uid: string,
-    pool: string[],
-    fallbackPool: string[],
-    nextOffset: () => number,
+    predicates: readonly ((cardId: string) => boolean)[],
   ) => {
     if (det.uidToCard[uid] !== undefined) return;
-    const offset = nextOffset();
-    det.uidToCard[uid] =
-      pool[offset] ?? fallbackPool[Math.floor(rng() * fallbackPool.length)];
+    const cardId = takeMatching(mainPool, predicates);
+    if (!cardId)
+      throw new Error("相手の非公開領域の枚数とデッキ構成が一致しません。");
+    det.uidToCard[uid] = cardId;
   };
-  const assignMain = (uid: string) =>
-    assign(uid, mainPool, fallback.mainPool, () => mainOffset++);
-  const assignYell = (uid: string) =>
-    assign(uid, yellPool, fallback.yellPool, () => yellOffset++);
+  const assignMain = (uid: string) => assignMainMatching(uid, []);
+  const assignYell = (uid: string) => {
+    if (det.uidToCard[uid] !== undefined) return;
+    const cardId = cheer.next().value;
+    if (!cardId)
+      throw new Error("相手の非公開領域の枚数とデッキ構成が一致しません。");
+    det.uidToCard[uid] = cardId;
+  };
   for (const uid of [...opp.life, ...opp.cheerDeck]) assignYell(uid);
-  for (const uid of [...opp.deck, ...opp.hand, ...opp.holoPower])
-    assignMain(uid);
-  // ゲーム準備中の裏向きステージ (通常は準備中に探索しないが安全のため)
-  for (const stack of [opp.center, opp.collab, ...opp.back]) {
-    if (!stack?.faceDown) continue;
-    for (const uid of [...stack.cards, ...stack.supports]) assignMain(uid);
+  // ゲーム準備中の裏向きステージにはホロメン/サポート種別を合わせて割り当てる
+  const oppFaceDown = [
+    ...(opp.center?.faceDown ? [{ stack: opp.center, isCenter: true }] : []),
+    ...(opp.collab?.faceDown ? [{ stack: opp.collab, isCenter: false }] : []),
+    ...opp.back
+      .filter((st) => st.faceDown)
+      .map((stack) => ({ stack, isCenter: false })),
+  ];
+  for (const { stack, isCenter } of oppFaceDown) {
+    const cardPredicates = isCenter
+      ? [isDebutHolomen, isAnyHolomen]
+      : [isSetupBackHolomen, isAnyHolomen];
+    for (const uid of stack.cards) assignMainMatching(uid, cardPredicates);
+    for (const uid of stack.supports) assignMainMatching(uid, [isSupportCard]);
     for (const uid of stack.yells) assignYell(uid);
   }
+  for (const uid of [...opp.deck, ...opp.hand, ...opp.holoPower])
+    assignMain(uid);
   // 領域から取り出し済みのままプロンプトに保留されているuid
   // (ライフ損失でshift済みのcheerAssign等)。相手のものは識別子が無いので補う
   for (const prompt of det.prompts) {

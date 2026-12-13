@@ -1,5 +1,8 @@
+import { logEntriesAfter } from "../../game/engine/logging";
+import { useAnimationClock } from "./animationClock";
+import { pileRect } from "./pileGeometry";
 import {
-  useEffect,
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
@@ -336,7 +339,7 @@ function untrackedHandDepartures(
 }
 
 /**
- * 非公開と公開をまたいだ移動を、非公開領域の増減枚数から推定する。
+ * 非公開領域を含む移動を、各領域の増減枚数から推定する。
  *
  * 公開領域に現れた実UIDには対応する直前のUIDがなく、非公開領域へ戻ったカードには
  * 行き先のUIDがないため、通常の突き合わせでは相手のプレイ・ブルーム・エール付与が
@@ -353,6 +356,7 @@ export function hiddenBoundaryTransitions(
   ]);
   const claimed = new Set(known);
   const transitions: ActionTransition[] = [];
+  const remainingLifeDepartures = [0, 0];
 
   for (const player of [0, 1] as const) {
     const budget = opaqueZoneBudget(previous[player], current[player], "out");
@@ -417,6 +421,7 @@ export function hiddenBoundaryTransitions(
         zone: location.zone,
       });
     }
+    remainingLifeDepartures[player] = budget.get("life") ?? 0;
   }
 
   for (const player of [0, 1] as const) {
@@ -437,6 +442,24 @@ export function hiddenBoundaryTransitions(
         sourceZone: source.zone,
         sourceStackId: source.stackId,
         zone,
+      });
+    }
+    // ライフとエールデッキはどちらも非公開。公開カードの移動を差し引いた
+    // 残りだけを、デッキ下の新しい位置IDを使って裏向きで戻す。
+    const returns = Math.min(
+      remainingLifeDepartures[player],
+      budget.get("cheerDeck") ?? 0,
+    );
+    if (!returns) continue;
+    for (const uid of current[player].cheerDeck.slice(-returns)) {
+      if (!isOpaqueUid(uid) || previousTracked.has(uid) || claimed.has(uid))
+        continue;
+      transitions.push({
+        player,
+        uid,
+        sourcePlayer: player,
+        sourceZone: "life",
+        zone: "cheerDeck",
       });
     }
   }
@@ -521,6 +544,10 @@ function zoneTargetRect(
     return element ? element.getBoundingClientRect() : null;
   }
   if (zone === "hand") {
+    const replayHand = document.querySelector<HTMLElement>(
+      `[data-replay-hand="${player}"] .replay-hand-cards`,
+    );
+    if (replayHand) return replayHand.getBoundingClientRect();
     const element =
       player === seat
         ? document.querySelector<HTMLElement>(".hand-cards")
@@ -561,48 +588,31 @@ function zoneTargetRect(
   const selectorZone =
     zone === "attached" || zone === "stage" || zone === "yell" ? null : zone;
   if (!selectorZone) return null;
-  const zoneElement = document.querySelector<HTMLElement>(
-    `[data-player="${player}"] [data-zone="${selectorZone}"]`,
-  );
-  const element =
-    zoneElement?.querySelector<HTMLElement>(".card, .slot-empty") ??
-    zoneElement;
-  if (!element) return null;
-  const rect = element.getBoundingClientRect();
-  return {
-    left: rect.left,
-    top: rect.top,
-    width: rect.width,
-    height: rect.height,
-  };
+  return pileRect(player, selectorZone) ?? null;
 }
 
-export function useCardActionAnimations(game: GameState, seat: PlayerId) {
+export function useCardActionAnimations(
+  game: GameState,
+  seat: PlayerId,
+  replayMode = false,
+) {
+  const clock = useAnimationClock();
   const [flights, setFlights] = useState<ActionFlight[]>([]);
   const [hiddenUids, setHiddenUids] = useState<Set<string>>(new Set());
   const [hiddenKinds, setHiddenKinds] = useState<Map<string, ActionKind>>(
     new Map(),
   );
   const [arrivedUids, setArrivedUids] = useState<Set<string>>(new Set());
+  const latestFlightByUid = useRef(new Map<string, string>());
   const previousSnapshotRef = useRef<ActionSnapshot | null>(null);
   const previousRectsRef = useRef<Map<string, StoredRect>>(new Map());
-  // 非公開領域へ入ったカードは現在のuidToCardから消えるため、直前の対応も残す。
-  const previousCardsRef = useRef<GameState["uidToCard"]>(game.uidToCard);
-  const previousArtworksRef = useRef<GameState["uidToArtwork"]>(
-    game.uidToArtwork,
-  );
   const previousLogIdRef = useRef(game.log.at(-1)?.id ?? 0);
-  const timersRef = useRef<number[]>([]);
 
   useLayoutEffect(() => {
     const previous = previousSnapshotRef.current;
     const previousRects = previousRectsRef.current;
-    const previousCards = previousCardsRef.current;
-    const previousArtworks = previousArtworksRef.current;
-    previousCardsRef.current = game.uidToCard;
-    previousArtworksRef.current = game.uidToArtwork;
     const previousLogId = previousLogIdRef.current;
-    const newLogs = game.log.filter((entry) => entry.id > previousLogId);
+    const newLogs = logEntriesAfter(game.log, previousLogId);
     const current = actionSnapshot(game);
     if (previous) {
       for (const player of [0, 1] as const) {
@@ -630,12 +640,16 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
     )
       return;
 
+    const redrawing = new Set(
+      newLogs.filter((e) => e.draw?.kind === "mulligan").map((e) => e.player),
+    );
     const handTransitions = ([0, 1] as const).flatMap<ActionTransition>(
       (player) => {
         const currentHand = new Set(current[player].hand);
         return previous[player].hand.flatMap((uid) => {
           if (currentHand.has(uid)) return [];
           const target = findLocation(current, uid);
+          if (target?.zone === "deck" && redrawing.has(player)) return [];
           return target
             ? [
                 {
@@ -680,7 +694,11 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
       previous[promptPlayer].pendingAttach.flatMap((uid) => {
         const target = findLocation(current, uid);
         if (!target || target.zone !== "attached") return [];
-        const source = previous[promptPlayer].pendingSources[uid];
+        const source =
+          previous[promptPlayer].pendingSources[uid] ??
+          findLocation(previous, uid);
+        if (source?.player === target.player && source.key === target.key)
+          return [];
         return [
           {
             player: target.player,
@@ -849,6 +867,12 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
         return [];
       // デッキから手札への移動は専用のドロー演出が担当する。
       if (source.zone === "deck" && target.zone === "hand") return [];
+      if (
+        source.zone === "hand" &&
+        target.zone === "deck" &&
+        redrawing.has(source.player)
+      )
+        return [];
       // ダウンによるアーカイブ移動は戦闘演出側のゴースト表示に任せる。
       if (
         resolvingDown &&
@@ -912,13 +936,8 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
           zoneTargetRect(player, zone, seat, targetStackId);
         if (!destination) return [];
 
-        // 位置IDの偽配置カードは使わず、実UIDだけ直前の対応へフォールバックする。
-        const cardId =
-          game.uidToCard[uid] ??
-          (isOpaqueUid(uid) ? undefined : previousCards[uid]);
-        const artworkKey =
-          game.uidToArtwork?.[uid] ??
-          (isOpaqueUid(uid) ? undefined : previousArtworks?.[uid]);
+        const cardId = game.uidToCard[uid];
+        const artworkKey = game.uidToArtwork[uid];
         const kind = transitionKind ?? actionKind(cardId, zone, sourceZone);
         const sourceOwner = sourcePlayer ?? player;
         const own = sourceOwner === seat;
@@ -964,14 +983,12 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
         const startY = source.top + source.height / 2 - height / 2;
         const rawEndX = destination.left + destination.width / 2 - width / 2;
         const rawEndY = destination.top + destination.height / 2 - height / 2;
-        const endX = Math.min(
-          Math.max(12, rawEndX),
-          window.innerWidth - width - 12,
-        );
-        const endY = Math.min(
-          Math.max(62, rawEndY),
-          window.innerHeight - height - 12,
-        );
+        const endX = replayMode
+          ? rawEndX
+          : Math.min(Math.max(12, rawEndX), window.innerWidth - width - 12);
+        const endY = replayMode
+          ? rawEndY
+          : Math.min(Math.max(62, rawEndY), window.innerHeight - height - 12);
         let controlX = startX + (endX - startX) * 0.5;
         let controlY = Math.max(
           92,
@@ -1031,6 +1048,7 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
           zone === "cheerDeck" ||
           targetIsFaceDown ||
           (zone === "hand" &&
+            !replayMode &&
             player !== seat &&
             (sourceWasHidden || !sourceZone));
 
@@ -1060,8 +1078,14 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
             delay: transitionDelay ?? index * 110,
             color,
             faceDown,
-            flipToBack: faceDown && own && sourceZone === "hand",
-            backKind: card?.cardType === "yell" ? "yell" : "holomen",
+            flipToBack:
+              faceDown && (replayMode || own) && sourceZone === "hand",
+            backKind:
+              zone === "cheerDeck" ||
+              zone === "life" ||
+              card?.cardType === "yell"
+                ? "yell"
+                : "holomen",
             showLabel: showLabel ?? true,
           },
         ];
@@ -1082,14 +1106,15 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
     });
 
     for (const flight of nextFlights) {
-      const finishTimer = window.setTimeout(
+      latestFlightByUid.current.set(flight.hideUid, flight.id);
+      clock.after(
         () => {
-          timersRef.current = timersRef.current.filter(
-            (currentTimer) => currentTimer !== finishTimer,
-          );
           setFlights((currentFlights) =>
             currentFlights.filter((item) => item.id !== flight.id),
           );
+          // 同じカードを続けて動かした場合、最新の移動が終わった時点で盤面に表示する。
+          if (latestFlightByUid.current.get(flight.hideUid) !== flight.id)
+            return;
           setHiddenUids((currentHidden) => {
             const next = new Set(currentHidden);
             next.delete(flight.hideUid);
@@ -1104,34 +1129,25 @@ export function useCardActionAnimations(game: GameState, seat: PlayerId) {
             new Set(currentArrived).add(flight.hideUid),
           );
 
-          const arrivalTimer = window.setTimeout(() => {
-            timersRef.current = timersRef.current.filter(
-              (currentTimer) => currentTimer !== arrivalTimer,
-            );
+          clock.after(() => {
+            if (latestFlightByUid.current.get(flight.hideUid) !== flight.id)
+              return;
+            latestFlightByUid.current.delete(flight.hideUid);
             setArrivedUids((currentArrived) => {
               const next = new Set(currentArrived);
               next.delete(flight.hideUid);
               return next;
             });
           }, 420);
-          timersRef.current.push(arrivalTimer);
         },
         ACTION_FLIGHT_DURATION + flight.delay + 70,
       );
-      timersRef.current.push(finishTimer);
     }
-  }, [game, seat]);
+  }, [game, seat, clock]);
 
-  useEffect(
-    () => () => {
-      for (const timer of timersRef.current) window.clearTimeout(timer);
-    },
-    [],
-  );
-
-  const captureActionRects = () => {
+  const captureActionRects = useCallback(() => {
     previousRectsRef.current = captureCardRects();
-  };
+  }, []);
 
   return {
     flights,

@@ -1,19 +1,26 @@
 import { getCard } from "../../data/loader";
-import type { AiLevel } from "../ai/types";
+import { validateReplay } from "./review";
+import {
+  count as integer,
+  object as record,
+  validLogEntry,
+  validPrompt,
+} from "./validation";
+import { isAiLevel, type AiLevel } from "../ai/types";
 import type { TurnOrderChoice } from "../ai/setup";
 import { parseDecksJson } from "../decks/storage";
 import { CPU_RULES_VERSION } from "./rulesVersion";
-import type { DeckList, GameState, Prompt } from "../types";
+import type { DeckList, GameState } from "../types";
 import { gameViewFor } from "../view";
 
-export const CPU_MATCH_STORAGE_KEY = "hololive-cardgame.cpu-match.v1";
+export const CPU_MATCH_STORAGE_KEY = "hololive-cardgame.cpu-match";
 export interface CpuMatchConfig {
   playerDeck: DeckList;
   cpuDeck: DeckList;
   level: AiLevel;
   turnOrder: TurnOrderChoice;
-  playerDeckRandom?: boolean;
-  cpuDeckRandom?: boolean;
+  playerDeckRandom: boolean;
+  cpuDeckRandom: boolean;
 }
 export interface SavedCpuMatch {
   sessionId: string;
@@ -30,11 +37,6 @@ export interface CpuMatchLoadResult {
 }
 type MatchStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 const source = (storage?: MatchStorage) => storage ?? window.localStorage;
-const record = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const integer = (value: unknown): value is number =>
-  Number.isSafeInteger(value) && (value as number) >= 0;
-
 // 誤った編集・欠損の検出用。暗号化や改ざん防止ではない。
 export function cpuSaveChecksum(text: string): string {
   let hash = 2166136261;
@@ -57,29 +59,6 @@ export function cpuMatchCardSignatures(
 }
 
 // 効果の継続情報も含め全状態を保存する。視点用のマスク済み状態は保存しない。
-const promptTypes = new Set<Prompt["type"]>([
-  "animationDelay",
-  "cheerAssign",
-  "chooseCenter",
-  "damageReplacementChoice",
-  "declareDice",
-  "effectArchiveHand",
-  "effectAttach",
-  "effectConfirm",
-  "effectPickCard",
-  "effectTarget",
-  "jankenHand",
-  "liveStart",
-  "mulliganChoice",
-  "mulliganPenalty",
-  "placeBack",
-  "placeCenter",
-  "reactiveSkill",
-  "ruleAbilityChoice",
-  "ruleDownChoice",
-  "setupReveal",
-  "triggerAbilityChoice",
-]);
 function validateSave(value: unknown): asserts value is SavedCpuMatch {
   if (
     !record(value) ||
@@ -95,9 +74,9 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
     throw new Error("保存データが破損しています。");
   const { config, game } = value;
   if (
-    !["easy", "normal", "hard", "expert", "master"].includes(
-      String(config.level),
-    ) ||
+    !isAiLevel(config.level) ||
+    typeof config.playerDeckRandom !== "boolean" ||
+    typeof config.cpuDeckRandom !== "boolean" ||
     !["random", "first", "second"].includes(String(config.turnOrder)) ||
     parseDecksJson(JSON.stringify([config.playerDeck, config.cpuDeck])).decks
       .length !== 2
@@ -106,6 +85,10 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
       "保存されたデッキや対戦設定を読み込めません。カードデータが変更された可能性があります。",
     );
   if (
+    typeof game.matchId !== "string" ||
+    !/^[a-f0-9]{32}$/.test(game.matchId) ||
+    !integer(game.startedAt) ||
+    !Number.isFinite(new Date(game.startedAt).valueOf()) ||
     !integer(game.rev) ||
     !integer(game.turn) ||
     !integer(game.nextStackId) ||
@@ -124,7 +107,8 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
     !record(game.usedTriggersThisTurn) ||
     !Array.isArray(game.extraTurns) ||
     !Array.isArray(game.diceMods) ||
-    !Array.isArray(game.skipResetActivate)
+    !Array.isArray(game.skipResetActivate) ||
+    !game.skipResetActivate.every((id) => Number.isSafeInteger(id))
   )
     throw new Error("保存された盤面を読み込めません。");
   for (const key of [
@@ -146,12 +130,16 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
   ])
     if (!Array.isArray(game[key]) || game[key].length !== 2)
       throw new Error("保存された盤面を読み込めません。");
-  for (const prompt of game.prompts)
+  for (const mod of game.turnModifiers)
     if (
-      !record(prompt) ||
-      !promptTypes.has(prompt.type as Prompt["type"]) ||
-      ![0, 1].includes(prompt.player as number)
+      !record(mod) ||
+      !Number.isSafeInteger(mod.stackId) ||
+      typeof mod.artPlus !== "number" ||
+      !Number.isFinite(mod.artPlus)
     )
+      throw new Error("保存された盤面を読み込めません。");
+  for (const prompt of game.prompts)
+    if (!validPrompt(prompt, game.uidToCard))
       throw new Error("保存された効果処理を読み込めません。");
   for (const id of Object.values(game.uidToCard)) {
     if (
@@ -179,7 +167,9 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
       typeof player.name !== "string" ||
       typeof player.oshiUid !== "string" ||
       !Object.hasOwn(game.uidToCard, player.oshiUid) ||
-      !Array.isArray(player.back)
+      getCard(game.uidToCard[player.oshiUid] as string).cardType !== "oshi" ||
+      !Array.isArray(player.back) ||
+      (player.mulliganCount !== undefined && !integer(player.mulliganCount))
     )
       throw new Error("保存されたプレイヤーを読み込めません。");
     for (const key of [
@@ -204,12 +194,18 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
     ])
       if (typeof player[key] !== "boolean")
         throw new Error("保存された使用状況を読み込めません。");
+    if (
+      Array.isArray(player.back) &&
+      player.back.some((stack: unknown) => stack === null)
+    )
+      throw new Error("保存されたホロメンを読み込めません。");
     for (const stack of [player.center, player.collab, ...player.back]) {
       if (stack === null) continue;
       if (
         !record(stack) ||
         !integer(stack.id) ||
-        !integer(stack.damage) ||
+        // HP指定は最大HPを超えられるため、負っているダメージは負数にもなる。
+        !Number.isSafeInteger(stack.damage) ||
         !integer(stack.enteredTurn) ||
         ["resting", "faceDown", "bloomedThisTurn", "usedArtsThisTurn"].some(
           (key) => typeof stack[key] !== "boolean",
@@ -217,24 +213,63 @@ function validateSave(value: unknown): asserts value is SavedCpuMatch {
       )
         throw new Error("保存されたホロメンを読み込めません。");
       for (const key of ["cards", "yells", "supports"]) uids(stack[key]);
-    }
-  }
-  if (game.uidToArtwork !== undefined) {
-    if (!record(game.uidToArtwork))
-      throw new Error("保存されたイラストを読み込めません。");
-    for (const [uid, artwork] of Object.entries(game.uidToArtwork))
+      const cardMap = game.uidToCard as Record<string, string>;
       if (
-        typeof game.uidToCard[uid] !== "string" ||
-        !getCard(game.uidToCard[uid] as string).imageVariants.includes(
-          String(artwork),
+        !(stack.cards as string[]).length ||
+        !(stack.cards as string[]).every(
+          (uid) => getCard(cardMap[uid]).cardType === "holomen",
+        ) ||
+        !(stack.yells as string[]).every(
+          (uid) => getCard(cardMap[uid]).cardType === "yell",
+        ) ||
+        !(stack.supports as string[]).every(
+          (uid) => getCard(cardMap[uid]).cardType === "support",
         )
       )
-        throw new Error(
-          "使用イラストが見つかりません。この対戦は再開できません。",
-        );
+        throw new Error("保存されたホロメンを読み込めません。");
+    }
   }
-  gameViewFor(game as unknown as GameState, 0);
-  gameViewFor(game as unknown as GameState, 1);
+  if (!record(game.uidToArtwork))
+    throw new Error("保存されたイラストを読み込めません。");
+  for (const [uid, artwork] of Object.entries(game.uidToArtwork))
+    if (
+      typeof artwork !== "string" ||
+      !Object.hasOwn(game.uidToCard, uid) ||
+      typeof game.uidToCard[uid] !== "string" ||
+      !getCard(game.uidToCard[uid] as string).imageVariants.includes(artwork)
+    )
+      throw new Error(
+        "使用イラストが見つかりません。この対戦は再開できません。",
+      );
+  const state = game as unknown as GameState;
+  let turn = 0;
+  for (const [index, entry] of state.log.entries()) {
+    if (
+      !validLogEntry(entry, state) ||
+      entry.id !== index + 1 ||
+      entry.turn < turn
+    )
+      throw new Error("保存された対戦ログを読み込めません。");
+    turn = entry.turn;
+  }
+  if (state.replay !== undefined) {
+    try {
+      const { final } = validateReplay(state.replay, state.matchId, state.log);
+      if (
+        final.startedAt !== state.startedAt ||
+        final.rev !== state.rev ||
+        final.turn !== state.turn ||
+        final.turnPlayer !== state.turnPlayer ||
+        final.step !== state.step ||
+        final.phase !== state.phase
+      )
+        throw new Error("再生記録と現在の盤面が一致しません。");
+    } catch {
+      throw new Error("保存された対戦ログを読み込めません。");
+    }
+  }
+  gameViewFor(state, 0);
+  gameViewFor(state, 1);
 }
 
 export function loadCpuMatch(storage?: MatchStorage): CpuMatchLoadResult {
@@ -245,7 +280,7 @@ export function loadCpuMatch(storage?: MatchStorage): CpuMatchLoadResult {
     const envelope: unknown = JSON.parse(raw);
     if (
       !record(envelope) ||
-      envelope.version !== 1 ||
+      envelope.version !== 2 ||
       typeof envelope.payload !== "string" ||
       envelope.checksum !== cpuSaveChecksum(envelope.payload)
     )
@@ -289,7 +324,7 @@ export function writeCpuMatch(
     throw new CpuSaveConflictError();
   const payload = JSON.stringify(save);
   const raw = JSON.stringify({
-    version: 1,
+    version: 2,
     rulesVersion: CPU_RULES_VERSION,
     checksum: cpuSaveChecksum(payload),
     payload,

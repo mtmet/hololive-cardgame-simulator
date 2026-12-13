@@ -1,4 +1,5 @@
 import * as E from "./engine";
+import { extendReplay } from "./engine/replay";
 import {
   cloneSimulationState,
   type OwnedSimulationState,
@@ -335,6 +336,116 @@ function diagnoseDuplicatePhysicalCardUids(state: GameState): void {
   }
 }
 
+const normalizeStagePosition = (pos: StagePosition): StagePosition =>
+  typeof pos === "string" ? pos : { back: pos.back };
+
+/** 許可されたフィールドだけを残した純粋な GameAction に正規化する。 */
+export function normalizeGameAction(action: GameAction): GameAction {
+  switch (action.type) {
+    case "resolveAnimationDelay":
+    case "resolveLiveStart":
+    case "resolveSetupReveal":
+    case "resolvePlaceBackDone":
+    case "goPerformance":
+    case "endTurn":
+    case "concede":
+      return { type: action.type };
+    case "resolveMulligan":
+      return { type: "resolveMulligan", redraw: action.redraw };
+    case "resolveMulliganPenalty":
+      return { type: "resolveMulliganPenalty", uids: [...action.uids] };
+    case "resolvePlaceCenter":
+      return { type: "resolvePlaceCenter", handUid: action.handUid };
+    case "resolvePlaceBackOne":
+      return { type: "resolvePlaceBackOne", handUid: action.handUid };
+    case "resolveCheerAssign":
+      return {
+        type: "resolveCheerAssign",
+        pos: normalizeStagePosition(action.pos),
+      };
+    case "resolveChooseCenter":
+      return { type: "resolveChooseCenter", backIndex: action.backIndex };
+    case "resolveTriggerAbilityChoice":
+      return { type: "resolveTriggerAbilityChoice", id: action.id };
+    case "resolveDamageReplacementChoice":
+      return { type: "resolveDamageReplacementChoice", id: action.id };
+    case "resolveRuleDownChoice":
+      return { type: "resolveRuleDownChoice", stackId: action.stackId };
+    case "resolveRuleAbilityChoice":
+      return { type: "resolveRuleAbilityChoice", id: action.id };
+    case "resolveEffectTarget":
+      return {
+        type: "resolveEffectTarget",
+        targetPlayer: action.targetPlayer,
+        pos: normalizeStagePosition(action.pos),
+      };
+    case "resolveEffectPickCard":
+      return { type: "resolveEffectPickCard", uids: [...action.uids] };
+    case "resolveEffectAttach":
+      return {
+        type: "resolveEffectAttach",
+        pos: normalizeStagePosition(action.pos),
+      };
+    case "resolveEffectArchiveHand":
+      return { type: "resolveEffectArchiveHand", uids: [...action.uids] };
+    case "resolveEffectConfirm":
+      return { type: "resolveEffectConfirm", yes: action.yes };
+    case "resolveReactiveSkill":
+      return { type: "resolveReactiveSkill", use: action.use };
+    case "resolveDeclareDice":
+      return { type: "resolveDeclareDice", value: action.value };
+    case "resolveJankenHand":
+      return { type: "resolveJankenHand", hand: action.hand };
+    case "playHolomen":
+      return { type: "playHolomen", handUid: action.handUid };
+    case "bloom":
+      return {
+        type: "bloom",
+        handUid: action.handUid,
+        pos: normalizeStagePosition(action.pos),
+      };
+    case "collab":
+      return { type: "collab", backIndex: action.backIndex };
+    case "batonTouch":
+      return action.yellUids !== undefined
+        ? {
+            type: "batonTouch",
+            backIndex: action.backIndex,
+            yellUids: [...action.yellUids],
+          }
+        : { type: "batonTouch", backIndex: action.backIndex };
+    case "playSupport":
+      return action.pos !== undefined
+        ? {
+            type: "playSupport",
+            handUid: action.handUid,
+            pos: normalizeStagePosition(action.pos),
+          }
+        : { type: "playSupport", handUid: action.handUid };
+    case "useGiftAbility":
+      return {
+        type: "useGiftAbility",
+        stackId: action.stackId,
+        index: action.index,
+        ...(action.supportUid !== undefined
+          ? { supportUid: action.supportUid }
+          : {}),
+        ...(action.archiveUid !== undefined
+          ? { archiveUid: action.archiveUid }
+          : {}),
+      };
+    case "useOshiSkill":
+      return { type: "useOshiSkill", sp: action.sp };
+    case "useArts":
+      return {
+        type: "useArts",
+        fromPos: action.fromPos,
+        artIndex: action.artIndex,
+        targetPos: normalizeStagePosition(action.targetPos),
+      };
+  }
+}
+
 /**
  * 検証済みの操作を複製した状態へ原子的に適用する。
  * 失敗時は元の状態を一切変更せず、成功時だけrevを1進める。
@@ -345,11 +456,16 @@ export function applyGameAction(
   action: GameAction,
   simulationRng?: () => number,
 ): GameState {
+  const normalized = normalizeGameAction(action);
+  const replay = state.replay;
+  const position = replay ? { ...state, replay: undefined } : state;
   if (simulationRng)
     return E.withGameRandomSource(simulationRng, () =>
-      applyCopiedAction(state, actor, action, cloneSimulationState),
+      applyCopiedAction(position, actor, normalized, cloneSimulationState),
     );
-  return applyCopiedAction(state, actor, action, structuredClone);
+  const next = applyCopiedAction(position, actor, normalized, structuredClone);
+  if (replay) next.replay = extendReplay(replay, position, next, normalized);
+  return next;
 }
 
 /**

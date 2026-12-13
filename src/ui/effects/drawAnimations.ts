@@ -1,3 +1,4 @@
+import { logEntriesAfter } from "../../game/engine/logging";
 import type { GameState, PlayerId } from "../../game/types";
 
 export const DRAW_FLIGHT_DURATION = 980;
@@ -74,8 +75,7 @@ export function isPrivateDrawUid(uid: string): boolean {
 }
 
 /**
- * 非公開UIDにはview上の偽配置cardIdを使わない。実カードと異なる表面を
- * 演出で見せる代わりに、CardViewの裏面フォールバックへ渡す。
+ * 非公開のドローは裏面で演出する。公開されたドローにはそのカードIDを使う。
  */
 export function drawAnimationCardId(
   uidToCard: Readonly<Record<string, string>>,
@@ -85,10 +85,10 @@ export function drawAnimationCardId(
 }
 
 export function drawAnimationArtworkKey(
-  uidToArtwork: Readonly<Record<string, string>> | undefined,
+  uidToArtwork: Readonly<Record<string, string>>,
   uid: string,
 ): string | undefined {
-  return isPrivateDrawUid(uid) ? undefined : uidToArtwork?.[uid];
+  return isPrivateDrawUid(uid) ? undefined : uidToArtwork[uid];
 }
 
 export function mulliganDrawBatches(drawn: DrawnCard[]): MulliganDrawBatch[] {
@@ -150,7 +150,7 @@ export function drawZoneSnapshot(game: GameState): DrawZoneSnapshot {
       ),
       handArtworkKeys: Object.fromEntries(
         player.hand.flatMap((uid) => {
-          const artworkKey = game.uidToArtwork?.[uid];
+          const artworkKey = game.uidToArtwork[uid];
           return artworkKey === undefined ? [] : [[uid, artworkKey] as const];
         }),
       ),
@@ -228,14 +228,9 @@ export function drawnCardsSince(
   const drawn: DrawnCard[] = [];
   let batchIndex = 0;
 
-  for (const entry of game.log) {
+  for (const entry of logEntriesAfter(game.log, previous.lastLogId)) {
     const player = entry.player;
-    if (
-      entry.id <= previous.lastLogId ||
-      (player !== 0 && player !== 1) ||
-      !entry.draw
-    )
-      continue;
+    if ((player !== 0 && player !== 1) || !entry.draw) continue;
 
     recordedPlayers.add(player);
     const redraw = entry.draw.kind === "mulligan";

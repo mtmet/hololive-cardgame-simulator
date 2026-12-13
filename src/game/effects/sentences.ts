@@ -2974,20 +2974,28 @@ function parseSentenceInner(text: string): Op[] | null {
     if (cond && then) return [{ t: "if", cond, then }];
   }
 
-  // --- 任意コスト (「〜することで、効果」形式) ---
+  // --- 「〜することで、効果」形式 (可能形を伴う場合だけ任意、それ以外は強制: Q177/Q178) ---
   m = text.match(/^(.+?)することで、(.+)$/);
   if (m) {
     const cost = parseCostClause(m[1]);
     const then = parseSentence(m[2]);
-    if (cost && then)
+    if (cost && then) {
+      // コスト支払い自体が任意(可能形を伴う)なら、支払い後にサイコロだけを辞退できる二重確認にはしない。
+      let optional = false;
+      if (then.length === 1 && then[0].t === "dice" && then[0].optional) {
+        delete then[0].optional;
+        optional = true;
+      }
       return [
         {
           t: "optionalCost",
           cost: cost.ops,
           then,
           label: `${cost.label}して効果を使いますか？`,
+          ...(optional ? {} : { mandatory: true as const }),
         },
       ];
+    }
   }
 
   // --- 任意コスト (「〜できる：効果」/「〜せる：効果」等の可能形コスト) ---
@@ -3429,7 +3437,7 @@ function parseCostClause(text: string): { ops: Op[]; label: string } | null {
       ops: [{ t: "revealTop", n: num(m[1]) }],
       label: `デッキの上から${m[1]}枚を公開`,
     };
-  // 汎用フォールバック: コスト文を通常のOp列として解析できればコストとして使う
+  // 通常効果と同じ構文のコストは、各命令を支払い必須として解析する。
   // (アーカイブ→デッキ移動等。「〜せる/られる」の任意形は各パーサーが吸収する)
   const generic = parseSentence(text);
   if (generic && generic.length > 0)
@@ -3448,7 +3456,7 @@ function parseDiceBranches(text: string): DiceBranch[] | null {
       for (const br of branches) applyNoLifeRider(br.ops);
       continue;
     }
-    // 「出た目の数Xにつき、(効果)」= 出た目に比例して効果を繰り返す
+    // 「出た目の数Xにつき、(効果)」を出目に比例する分岐として扱う
     const pv = t.match(/^出た目の数(\d+)につき、(.+)$/);
     if (pv) {
       const pvOps = parseSentence(pv[2]);

@@ -62,14 +62,6 @@
   transform: translate(-50%, -50%) rotate(90deg);
   filter: none;
 }
-.card-yell {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text);
-  font-weight: bold;
-  border-radius: 6px;
-}
 .yell-dots {
   position: relative;
   display: flex;
@@ -79,8 +71,8 @@
   margin-top: 2px;
 }
 .yell-dot {
-  width: 12px;
-  height: 12px;
+  width: var(--yell-dot-size);
+  height: var(--yell-dot-size);
   border-radius: 50%;
   border: 1px solid rgba(0, 0, 0, 0.4);
   display: inline-block;

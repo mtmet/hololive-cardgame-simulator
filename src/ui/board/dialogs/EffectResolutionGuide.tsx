@@ -37,10 +37,13 @@ export function resolutionInfo(
 ): EffectInfo {
   const info: EffectInfo = { label: source.label };
   const uid = source.sourceSupportUid ?? source.sourceCardUid;
-  const id =
-    (uid && game.uidToCard[uid]) ??
-    sourceCardId(game, source.sourceStackId) ??
-    source.artRef?.cardId;
+  const oshiId = game.uidToCard[game.players[source.player].oshiUid];
+  const id = source.originOshiSkill
+    ? oshiId
+    : ((uid && game.uidToCard[uid]) ??
+      sourceCardId(game, source.sourceStackId) ??
+      source.artRef?.cardId ??
+      oshiId);
   if (!id) return info;
   const card = getCard(id);
   if (card.cardType === "support")

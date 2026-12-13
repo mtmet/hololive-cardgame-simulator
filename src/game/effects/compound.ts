@@ -1,4 +1,5 @@
 // カード本文の解析：compound。
+import { parseCompoundProgram } from "./compoundPrograms";
 import type { Color } from "../../data/types";
 import { parseCond, parseDiceCond } from "./conditions";
 import {
@@ -22,19 +23,40 @@ import {
 import { NO_LIFE_RIDER, COUNT_CAP_RIDER, parseSentence } from "./sentences";
 import type { EffectProgram, Op } from "./types";
 
+// 同じカード本文は探索の各分岐で繰り返し使う。呼び出し側は返された命令を編集できる。
+const parsedPrograms = new Map<string, EffectProgram | null>();
+
 /**
  * 効果テキストを解析する。
  * 本体 (parseEffectBody) は多数の早期returnを持つので、位置ヘッダの付与は
  * ここでまとめて行う。各returnへ個別に足すと付け忘れが起きるため。
  */
 export function parseEffect(text: string): EffectProgram | null {
+  const cached = parsedPrograms.get(text);
+  if (cached !== undefined) return cached && structuredClone(cached);
   const program = parseEffectBody(text);
-  if (!program) return null;
-  const positions = parsePositionHeader(text);
-  return positions ? { ...program, positions } : program;
+  const positions = program && parsePositionHeader(text);
+  const result = program && positions ? { ...program, positions } : program;
+  if (parsedPrograms.size >= 4096) parsedPrograms.clear();
+  parsedPrograms.set(text, result && structuredClone(result));
+  return result;
+}
+
+export function parseSupportEffect(
+  cardId: string,
+  text: string,
+): EffectProgram | null {
+  const program = parseEffect(text);
+  const first = program?.ops[0];
+  // Q638: ごきげんカレーはHPが減っているホロメンだけを選べる。
+  if (cardId === "hSD19-010" && first?.t === "heal")
+    first.filter = { ...first.filter, damagedAtLeast: 1 };
+  return program;
 }
 
 function parseEffectBody(text: string): EffectProgram | null {
+  const matched = parseCompoundProgram(text);
+  if (matched) return { text, ops: matched };
   if (!text.trim()) return { ops: [], text };
   // 回数制限・ポジション限定ヘッダのみ除去 ([AかB]の選択肢括弧は残す)
   let t = normalizeText(text)

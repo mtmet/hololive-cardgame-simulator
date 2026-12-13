@@ -1,21 +1,7 @@
 // ============================================================
-// expert CPU の情報集合モンテカルロ木探索 (IS-MCTS)
-//
-// 幅を固定せず、有望な枝へ試行を集中させる統計的best-first探索。
-// 探索の幅を人が決めないので、同じ計算量を自動的に深い読みへ配分する。
-//
-// 1. 反復ごとにdeterminizeし直す (SO-ISMCTS)。隠し情報の偏りに強く、
-//    枝の合法性の揺れもavailability数で吸収する
-// 2. 枝の選択はPUCT。事前確率をルールベース方策の順位から作り、
-//    段階的拡張 (progressive widening) で訪問が増えた節点だけ幅を広げる
-// 3. 葉はルールベース方策のプレイアウトで進め、木の深さに関係なく
-//    「自分のターン + 相手の返し」の同じ絶対ターンで評価する
-// 4. 同一ターン内の次の決定では部分木を引き継いで探索を積み増す。
-//    探索済みの手順をそのまま再生することはせず、毎回読み直す
-//
-// 以前の実装は固定幅ビーム + paranoid応手読み (turnSearch.ts) だった。
-// 共通の相手 (hard) に対する勝率で 56.5% → 83.3% と明確に上回ったため
-// 置き換えた。
+// Expert と Master の情報集合モンテカルロ木探索 (IS-MCTS)
+// 反復ごとに非公開領域を補い、PUCTと段階的拡張で有望な枝を深く読む。
+// ルートでは同じ条件で候補を比較し、平均評価の低い半分を段階的に落とす。
 // ============================================================
 import {
   advanceSimulation,
@@ -33,60 +19,40 @@ import {
   type CandidateMove,
 } from "./legalMoves";
 import { findLethalPlan } from "./lethal";
+import { TriedMoves, mainPosition, repeatableAction } from "./moveHistory";
 import { mulberry32, type AiOptions } from "./types";
 
 /**
  * 探索量。1反復のコストは「木を降りる適用 + 葉のプレイアウト」で、
  * 木が深まるほどプレイアウトが短くなるため反復あたりの費用は逓減する。
  */
-export const MCTS = {
-  /** 木を新規に作る決定 (ターンの最初の手など) の反復数 */
-  iterations: 1400,
-  /** 部分木を引き継いだ決定の追加反復数 */
-  reuseIterations: 320,
-  /** 引き継ぎに必要な最低訪問数。これ未満なら新規扱いで探索し直す */
-  reuseMinVisits: 48,
-  /** プロンプト解決だけの決定 (影響が小さく回数が多い) の反復数 */
-  promptIterations: 320,
-  /** 引き継ぎ時に読み飛ばしてよい演出待ちの最大数 */
-  autoResolveGap: 8,
-  /** PUCTの探索係数 */
-  explore: 1.6,
-  /** 事前確率のルールベース順位ごとの減衰率 */
-  priorDecay: 0.7,
-  /** 段階的拡張の初期幅と成長率 (幅 = base + rate * sqrt(訪問数)) */
-  widenBase: 4,
-  widenRate: 1.5,
-  /** 木で展開する深さの上限 */
-  maxDepth: 48,
-  /** 葉のプレイアウトで進める手数の上限 */
-  rolloutActionLimit: 64,
-  /** 未探索の枝を「列挙の近似が外れた候補」と見なす連続失敗回数 */
-  failureLimit: 3,
-  /** 価値の基準線を作るプレイアウト数 (決定ごとに1回だけ) */
-  baselineSamples: 4,
-  /** 基準線との差を[-1,1]へ潰す尺度 */
-  valueScale: 3500,
-  /** 最終手を価値で選ぶ時に信頼する最低訪問割合 (最多訪問比) */
-  selectVisitRatio: 0.2,
-};
-
-/** Expert と Master で統計・予算を混ぜずに共通の探索器を使う。 */
-export type TreeSearchConfig = typeof MCTS & {
-  rootHalving?: boolean;
-  rootCandidates?: number;
-  priorUniform?: number;
+export interface TreeSearchConfig {
+  iterations: number;
+  /** 効果の選択など、プロンプトを解決する判断の反復数。 */
+  promptIterations: number;
+  /** PUCTの探索係数。 */
+  explore: number;
+  /** 定石順位に付ける事前確率の減衰率と、一様分布を混ぜる割合。 */
+  priorDecay: number;
+  priorUniform: number;
+  /** 展開幅は widenBase + widenRate × √訪問数。 */
+  widenBase: number;
+  widenRate: number;
+  maxDepth: number;
+  rolloutActionLimit: number;
+  failureLimit: number;
+  baselineSamples: number;
+  /** 深い盤面評価と基準線の差を勝敗と比較できる尺度に変換する。 */
+  valueScale: number;
+  rootCandidates: number;
   horizonTurns?: number;
-  maxTimeMs?: number;
-  ownedSimulation?: boolean;
-};
-
-/** 選択の余地がない演出待ち。引き継ぎ時にこれだけは読み飛ばせる。 */
-const AUTO_RESOLVE_TYPES = new Set<GameAction["type"]>([
-  "resolveAnimationDelay",
-  "resolveLiveStart",
-  "resolveSetupReveal",
-]);
+  maxTimeMs: number;
+  ownedSimulation: boolean;
+  tacticalPicks?: boolean;
+  orderMoves?: typeof orderHeuristic;
+  value?: (s: GameState, seat: PlayerId) => number;
+  finalistTurns?: number;
+}
 
 interface Edge {
   action: GameAction;
@@ -113,23 +79,20 @@ interface Node {
   edges: Map<string, Edge>;
 }
 
-/** 同一ターン内で引き継ぐ部分木。AiOptionsは1対局中同じ参照。 */
-interface Session {
-  seat: PlayerId;
-  /** 部分木を作った時点のグローバルターン */
-  turn: number;
-  /** 部分木を作った時点の観測rev */
-  rev: number;
-  /** 引き継いだ統計と尺度を揃えるため据え置く価値の基準線 */
-  baseline: number;
-  root: Node;
-}
-
-const sessions = new WeakMap<AiOptions, Session>();
 class DiscardSimulation extends Error {}
 
 function actionKey(action: GameAction): string {
   return JSON.stringify(action);
+}
+
+/** 配り直しで同じ仮UIDが別のカードになる。深い枝の統計はカード種別で共有する。 */
+function sampledActionKey(state: GameState, action: GameAction): string {
+  const id = (uid: string) => state.uidToCard[uid] ?? uid;
+  if ("handUid" in action)
+    return JSON.stringify({ ...action, handUid: id(action.handUid) });
+  if ("uids" in action)
+    return JSON.stringify({ ...action, uids: action.uids.map(id) });
+  return actionKey(action);
 }
 
 function newNode(): Node {
@@ -165,11 +128,19 @@ function rankedCandidates(
   state: GameState,
   actor: PlayerId,
   rng: () => number,
+  config: TreeSearchConfig,
+  inTree = false,
 ): CandidateMove[] {
-  return orderHeuristic(
+  return (config.orderMoves ?? orderHeuristic)(
     state,
     actor,
-    enumerateCandidates(state, actor, rng),
+    enumerateCandidates(
+      state,
+      actor,
+      rng,
+      inTree && config.tacticalPicks,
+      !!config.tacticalPicks,
+    ),
     rng,
   );
 }
@@ -182,7 +153,7 @@ function priorOf(
 ): number {
   const decay = config.priorDecay;
   const norm = (1 - decay) / (1 - decay ** count);
-  const uniform = config.priorUniform ?? 0;
+  const uniform = config.priorUniform;
   return (1 - uniform) * decay ** rank * norm + uniform / count;
 }
 
@@ -207,6 +178,7 @@ function leafValue(
 ): number {
   if (state.phase === "finished")
     return state.winner === null ? 0 : state.winner === seat ? 1 : -1;
+  if (config.value) return config.value(state, seat);
   // 終局 (±1) が必ず最上/最下になるよう、非終局は少し内側に収める。
   return (
     0.95 *
@@ -224,8 +196,10 @@ function rollout(
   stopTurn: number,
   config: TreeSearchConfig,
   deadline = Infinity,
+  gameRng = rng,
 ): GameState {
   let current = state;
+  const tried = config.finalistTurns ? new TriedMoves() : null;
   for (let step = 0; step < config.rolloutActionLimit; step++) {
     if (
       deadline !== Infinity &&
@@ -234,24 +208,55 @@ function rollout(
     )
       break;
     if (current.phase === "finished" || current.turn >= stopTurn) break;
+    if (config.finalistTurns && current.log.length > 1)
+      current.log = current.log.slice(-1);
     const actor = activeSeatOf(current);
     if (actor === null) break;
     let next: GameState | null = null;
-    for (const candidate of rankedCandidates(current, actor, rng)) {
+    let position: string | null = null;
+    const rev = current.rev;
+    for (const candidate of rankedCandidates(current, actor, rng, config)) {
+      if (tried && repeatableAction(candidate.action)) {
+        position ??= mainPosition(current);
+        if (tried.has(position, candidate.action, rev)) continue;
+      }
       next = tryApply(
         current,
         actor,
         candidate.action,
-        rng,
+        gameRng,
         config,
         candidate.verify,
       );
-      if (next) break;
+      if (next) {
+        if (tried && position && repeatableAction(candidate.action))
+          tried.record(position, candidate.action, rev);
+        break;
+      }
     }
     if (!next) break;
     current = next;
   }
   return current;
+}
+
+/** 呼び出し元が占有する局面を同じターンまで進め、完走した標本だけを採点する。 */
+export function rolloutToTurn(
+  state: GameState,
+  seat: PlayerId,
+  stopTurn: number,
+  config: TreeSearchConfig,
+  policyRng: () => number,
+  gameRng: () => number,
+  deadline: number,
+) {
+  try {
+    const end = rollout(state, policyRng, stopTurn, config, deadline, gameRng);
+    if (end.phase !== "finished" && end.turn < stopTurn) return;
+    return leafValue(end, seat, 0, config);
+  } catch (error) {
+    if (!(error instanceof DiscardSimulation)) throw error;
+  }
 }
 
 /**
@@ -299,12 +304,28 @@ function edgesFor(
   node: Node,
   ranked: readonly CandidateMove[],
   config: TreeSearchConfig,
+  sampled?: GameState,
 ): Edge[] {
   const width =
     config.widenBase + Math.floor(config.widenRate * Math.sqrt(node.visits));
   const allowed: Edge[] = [];
+  const distinct = sampled ? new Set<string>() : null;
+  const prompt = sampled?.prompts[0];
+  const context = sampled
+    ? JSON.stringify([
+        sampled.turn,
+        sampled.step,
+        prompt?.player ?? sampled.turnPlayer,
+        prompt?.type,
+        prompt && "ctx" in prompt ? prompt.ctx?.label : "",
+      ])
+    : "";
   ranked.forEach((candidate, rank) => {
-    const key = actionKey(candidate.action);
+    const key = sampled
+      ? context + sampledActionKey(sampled, candidate.action)
+      : actionKey(candidate.action);
+    if (distinct?.has(key)) return;
+    distinct?.add(key);
     let edge = node.edges.get(key);
     if (!edge) {
       if (rank >= width) return;
@@ -323,6 +344,8 @@ function edgesFor(
     else if (edge.visits === 0 && rank >= width) return;
     // 探索した枝も未探索の枝も、合法として現れた回数を数える (ISMCTS)。
     edge.available++;
+    // この標本で列挙された実体を使い、以前の標本のUIDを適用しない。
+    if (sampled) edge.action = candidate.action;
     edge.verify = candidate.verify;
     allowed.push(edge);
   });
@@ -369,7 +392,8 @@ function simulate(
   rng: () => number,
   config: TreeSearchConfig,
   deadline = Infinity,
-): void {
+  gameRng = rng,
+): number | undefined {
   try {
     const visitedNodes: Node[] = [root];
     const visitedEdges: Edge[] = [];
@@ -386,13 +410,23 @@ function simulate(
       )
         return;
       if (state.phase === "finished" || state.turn >= stopTurn) break;
+      // 仮想対局の古い演出ログは以降のルール判定で読まれない。最新IDは維持する。
+      if (config.finalistTurns && state.log.length > 1)
+        state.log = state.log.slice(-1);
       const actor = activeSeatOf(state);
       if (actor === null) break;
       const ranked =
-        depth === 0 ? rootRanked : rankedCandidates(state, actor, rng);
+        depth === 0
+          ? rootRanked
+          : rankedCandidates(state, actor, rng, config, true);
       if (ranked.length === 0) break;
 
-      let allowed = edgesFor(node, ranked, config);
+      let allowed = edgesFor(
+        node,
+        ranked,
+        config,
+        depth > 0 && config.finalistTurns ? state : undefined,
+      );
       let chosen: Edge | null = null;
       let advanced: GameState | null = null;
       // 適用に失敗した枝はこの反復だけ外して選び直す。determinizationが違えば
@@ -404,7 +438,7 @@ function simulate(
           state,
           actor,
           edge.action,
-          rng,
+          gameRng,
           config,
           edge.verify,
         );
@@ -417,7 +451,10 @@ function simulate(
         edge.failures++;
         allowed = allowed.filter((item) => item !== edge);
       }
-      if (!chosen || !advanced) break;
+      if (!chosen || !advanced) {
+        if (config.finalistTurns && depth === 0) return -1;
+        break;
+      }
 
       visitedEdges.push(chosen);
       const expanded = chosen.child === null;
@@ -429,15 +466,16 @@ function simulate(
       if (expanded) break;
     }
 
-    const settled = rollout(state, rng, stopTurn, config, deadline);
+    const settled = rollout(state, rng, stopTurn, config, deadline, gameRng);
     // 時間切れで同じターンまで読み切れなかった標本は統計へ混ぜない。
     if (deadline !== Infinity && performance.now() >= deadline) return;
     const value = leafValue(settled, seat, baseline, config);
     for (const visited of visitedNodes) visited.visits++;
     for (const edge of visitedEdges) {
       edge.visits++;
-      edge.total += value;
+      edge.total += config.finalistTurns ? value - baseline : value;
     }
+    if (visitedEdges.length > 0) return value;
   } catch (error) {
     if (!(error instanceof DiscardSimulation)) throw error;
   }
@@ -448,22 +486,15 @@ function simulate(
  * 根では prior に任せず全候補へ試行を割り当てる。枝の先は通常の PUCT で
  * 手順・相手の応手を改善するため、単純な定石プレイアウトの比較ではない。
  */
-function raceRoot(
-  root: Node,
+function rootRepresentatives(
   base: GameState,
-  seat: PlayerId,
-  stopTurn: number,
-  fallback: readonly CandidateMove[],
-  baseline: number,
-  options: AiOptions,
+  rankedMoves: readonly CandidateMove[],
   config: TreeSearchConfig,
-  iterations: number,
-  deadline: number,
 ): CandidateMove[] {
   // 同一カードの別コピーも合法候補としては残すが、初回の探索枠を独占させない。
   const representatives: CandidateMove[] = [];
   const seen = new Set<string>();
-  for (const candidate of fallback) {
+  for (const candidate of rankedMoves) {
     const key = JSON.stringify(candidate.action, (field, value: unknown) =>
       field === "handUid" && typeof value === "string"
         ? (base.uidToCard[value] ?? value)
@@ -473,7 +504,7 @@ function raceRoot(
     seen.add(key);
     representatives.push(candidate);
   }
-  const limit = config.rootCandidates ?? 32;
+  const limit = config.rootCandidates;
   // 種類ごとに1手は残し、Bloomや付与先の多さで交代・スキル・パスを締め出さない。
   const kinds = new Set<GameAction["type"]>();
   const diverse = representatives.filter((candidate) => {
@@ -486,7 +517,22 @@ function raceRoot(
     if (selected.size >= limit) break;
     selected.add(candidate);
   }
-  let alive = representatives.filter((candidate) => selected.has(candidate));
+  return representatives.filter((candidate) => selected.has(candidate));
+}
+
+function raceRoot(
+  root: Node,
+  base: GameState,
+  seat: PlayerId,
+  stopTurn: number,
+  rankedMoves: readonly CandidateMove[],
+  baseline: number,
+  options: AiOptions,
+  config: TreeSearchConfig,
+  iterations: number,
+  deadline: number,
+): CandidateMove[] {
+  const alive = rootRepresentatives(base, rankedMoves, config);
   const eliminated: CandidateMove[] = [];
   let remaining = iterations;
   const score = (candidate: CandidateMove): number => {
@@ -527,76 +573,115 @@ function raceRoot(
   return [
     ...alive,
     ...eliminated,
-    ...fallback.filter((candidate) => !searched.has(candidate)),
+    ...rankedMoves.filter((candidate) => !searched.has(candidate)),
   ];
 }
 
-/**
- * 引き継いだ節点の枝を、今回driverが渡した候補だけに絞る。
- * プロンプトの組合せ候補 (pickSamples) は列挙のたびに変わるため、
- * 実局面に無い枝を残すと選べない手を推してしまう。
- */
-function pruneToCandidates(
-  node: Node,
-  candidates: readonly CandidateMove[],
-): void {
-  const keys = new Set(
-    candidates.map((candidate) => actionKey(candidate.action)),
-  );
-  let visits = 0;
-  for (const [key, edge] of [...node.edges]) {
-    if (!keys.has(key)) {
-      node.edges.delete(key);
-      continue;
-    }
-    visits += edge.visits;
-  }
-  node.visits = visits;
-}
-
-/**
- * 前回の決定で残した部分木のうち、今の観測に対応する節点を返す。
- *
- * 引き継げるのは「前回の推奨手がそのまま適用された」と確信できる時だけ。
- * driverは順序の先頭でverify不要な候補を無検証で採用するため、前回の
- * 先頭手がverify不要だったなら、実局面でもそれが適用されている。
- * revの差から、その後に挟まった演出待ちの解決だけを読み飛ばす。
- */
-function reusableRoot(
-  options: AiOptions,
-  view: GameState,
+/** 同じ相手札・乱数で全候補を試した組だけを比較。少数の有望手は次の攻防まで読み直す。 */
+function raceFinalists(
+  base: GameState,
   seat: PlayerId,
-): { root: Node; baseline: number } | null {
-  const session = sessions.get(options);
-  sessions.delete(options);
-  if (!session || session.seat !== seat || session.turn !== view.turn)
-    return null;
-  const gap = view.rev - session.rev - 1;
-  if (gap < 0 || gap > MCTS.autoResolveGap) return null;
-
-  let node = session.root;
-  for (let step = 0; step < gap; step++) {
-    const edges = [...node.edges.values()];
-    if (edges.length !== 1) return null;
-    const [edge] = edges;
-    if (!AUTO_RESOLVE_TYPES.has(edge.action.type) || !edge.child) return null;
-    node = edge.child;
-  }
-  return { root: node, baseline: session.baseline };
-}
-
-/**
- * expert: 候補を情報集合MCTSの結果順に並べる。
- * 探索しなかった候補はルールベース順のまま後置し、driverの検証で
- * 先頭が不合法だった場合のフォールバックとして機能させる。
- */
-export function orderMcts(
-  view: GameState,
-  seat: PlayerId,
-  candidates: readonly CandidateMove[],
+  rankedMoves: readonly CandidateMove[],
   options: AiOptions,
+  config: TreeSearchConfig,
+  iterations: number,
+  deadline: number,
 ): CandidateMove[] {
-  return orderTreeSearch(view, seat, candidates, options, MCTS);
+  const alive = rootRepresentatives(base, rankedMoves, config);
+  if (alive.length === 1) return [...rankedMoves];
+  const eliminated: CandidateMove[] = [];
+  let root = newNode();
+  let remaining = iterations;
+  const totals = new Map<CandidateMove, number>();
+  let turns = config.horizonTurns ?? 2;
+  const rank = () =>
+    alive.sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0));
+  const run = (maxBatches: number, until: number) => {
+    let completed = 0;
+    while (completed < maxBatches && remaining >= alive.length) {
+      if (performance.now() >= until) break;
+      const det = determinize(base, seat, options.rng, options.opponentDeck);
+      const seed = Math.floor(options.rng() * 0x1_0000_0000);
+      const batch: number[] = [];
+      const anchor = config.value?.(det, seat) ?? 0;
+      let aborted = false;
+      for (const candidate of alive) {
+        const value = simulate(
+          root,
+          det,
+          seat,
+          base.turn + turns,
+          [candidate],
+          anchor,
+          mulberry32(seed),
+          config,
+          until,
+          mulberry32(seed ^ 0xbdf1a3c9),
+        );
+        remaining--;
+        if (performance.now() >= until) return completed;
+        if (value === undefined) {
+          aborted = true;
+          break;
+        }
+        batch.push(value);
+      }
+      if (aborted) continue;
+      completed++;
+      const mean = batch.reduce((sum, v) => sum + v, 0) / batch.length;
+      alive.forEach((candidate, i) =>
+        totals.set(candidate, (totals.get(candidate) ?? 0) + batch[i] - mean),
+      );
+    }
+    return completed;
+  };
+  const now = performance.now();
+  const until = (share: number) => now + (deadline - now) * share;
+  let batches = 0;
+  // 最初に現在のターンだけをすばやく比較する。遅い端末でも攻撃機会を見落としにくい。
+  turns = 1;
+  batches += run(2, until(0.12));
+  turns = config.horizonTurns ?? 2;
+  root = newNode();
+  for (const [target, share] of [
+    [8, 0.25],
+    [4, 0.43],
+    [2, 0.65],
+  ] as const) {
+    if (alive.length <= target) continue;
+    batches += run(
+      Math.max(2, Math.floor((iterations * 0.16) / alive.length)),
+      until(share),
+    );
+    rank();
+    eliminated.unshift(...alive.splice(target));
+  }
+  batches += run(
+    Math.max(0, Math.floor((remaining - iterations * 0.35) / alive.length)),
+    until(0.65),
+  );
+  const near = new Map(
+    alive.map((move) => [move, (totals.get(move) ?? 0) / Math.max(1, batches)]),
+  );
+  totals.clear();
+  turns = batches > 0 ? config.finalistTurns! : (config.horizonTurns ?? 2);
+  root = newNode();
+  const farBatches = run(Infinity, deadline);
+  // 返しまでの比較を残し、長い読みが少数の幸運な展開だけで決まることを避ける。
+  const farWeight = batches ? (0.45 * farBatches) / (farBatches + 8) : 1;
+  for (const move of alive)
+    totals.set(
+      move,
+      (1 - farWeight) * near.get(move)! +
+        (farWeight * (totals.get(move) ?? 0)) / Math.max(1, farBatches),
+    );
+  rank();
+  const searched = new Set([...alive, ...eliminated]);
+  return [
+    ...alive,
+    ...eliminated,
+    ...rankedMoves.filter((move) => !searched.has(move)),
+  ];
 }
 
 export function orderTreeSearch(
@@ -605,118 +690,71 @@ export function orderTreeSearch(
   candidates: readonly CandidateMove[],
   options: AiOptions,
   config: TreeSearchConfig,
+  findWin: (
+    view: GameState,
+    seat: PlayerId,
+    candidates: readonly CandidateMove[],
+    deadline: number,
+  ) => GameAction | undefined = (view, seat) => findLethalPlan(view, seat)?.[0],
 ): CandidateMove[] {
-  const deadline = performance.now() + (config.maxTimeMs ?? Infinity);
-  if (config.rootHalving) sessions.delete(options);
-  const fallback = orderHeuristic(view, seat, candidates, options.rng);
+  const deadline = performance.now() + config.maxTimeMs;
+  const rankedMoves = (config.orderMoves ?? orderHeuristic)(
+    view,
+    seat,
+    candidates,
+    options.rng,
+  );
 
-  // 確定リーサルは探索せず即答する (保守的な確定打点だけを見るソルバー)。
-  const lethalPlan = findLethalPlan(view, seat);
-  if (lethalPlan?.[0]) {
-    sessions.delete(options);
-    const key = actionKey(lethalPlan[0]);
+  // この難易度のソルバーが詰みを確認したらモンテカルロ探索を省く。
+  const winningMove = findWin(view, seat, candidates, deadline);
+  if (winningMove) {
+    const key = actionKey(winningMove);
     const lethalMove = candidates.find(
       (candidate) => actionKey(candidate.action) === key,
     );
     if (lethalMove)
-      return [lethalMove, ...fallback.filter((item) => item !== lethalMove)];
+      return [lethalMove, ...rankedMoves.filter((item) => item !== lethalMove)];
   }
 
   // 選択の余地がない局面と、盤面評価の材料が乏しいゲーム準備中は探索しない。
-  if (fallback.length <= 1 || view.phase !== "playing") {
-    sessions.delete(options);
-    return fallback;
-  }
+  if (rankedMoves.length <= 1 || view.phase !== "playing") return rankedMoves;
 
-  const reused = config.rootHalving ? null : reusableRoot(options, view, seat);
-  const root = reused?.root ?? newNode();
-  if (reused) pruneToCandidates(root, candidates);
-  const carried = reused && root.visits >= config.reuseMinVisits;
-  const iterations = carried
-    ? config.reuseIterations
-    : view.prompts.length > 0
-      ? config.promptIterations
-      : config.iterations;
+  const iterations = view.prompts.length
+    ? config.promptIterations
+    : config.iterations;
 
   // 「自分のターン + 相手の返し」を読む。ログは評価に関与せず
   // クローンコストだけ増やすので空にする。
   const stopTurn = view.turn + (config.horizonTurns ?? 2);
   const base: GameState = { ...view, log: [] };
-  // 引き継いだ統計は前回の基準線で貯まっているので、尺度を揃えて据え置く。
-  const baseline = carried
-    ? reused.baseline
-    : referenceBaseline(base, seat, options, stopTurn, config, deadline);
-  if (config.rootHalving) {
-    return raceRoot(
-      root,
+  if (config.finalistTurns)
+    return raceFinalists(
       base,
       seat,
-      stopTurn,
-      fallback,
-      baseline,
+      rankedMoves,
       options,
       config,
       iterations,
       deadline,
     );
-  } else
-    for (let iteration = 0; iteration < iterations; iteration++) {
-      const det = determinize(base, seat, options.rng, options.opponentDeck);
-      simulate(
-        root,
-        det,
-        seat,
-        stopTurn,
-        fallback,
-        baseline,
-        options.rng,
-        config,
-      );
-    }
-
-  // 枝を実候補へ戻す。ルート枝はdriverの候補から作ったので必ず対応が付く。
-  const byKey = new Map<string, CandidateMove>();
-  for (const candidate of fallback) {
-    const key = actionKey(candidate.action);
-    if (!byKey.has(key)) byKey.set(key, candidate);
-  }
-  const entries: { edge: Edge; candidate: CandidateMove }[] = [];
-  for (const [key, edge] of root.edges) {
-    const candidate = byKey.get(key);
-    if (candidate) entries.push({ edge, candidate });
-  }
-
-  // 最多訪問の一定割合以上を集めた枝だけを信頼し、その中の最良平均を採る。
-  // 純粋な最多訪問だと、反復数が少ない決定で事前確率 (=ルールベースの
-  // 好み) がそのまま残り、探索が見つけた手を捨ててしまう。
-  const maxVisits = entries.reduce(
-    (best, entry) => Math.max(best, entry.edge.visits),
-    0,
+  const baseline = referenceBaseline(
+    base,
+    seat,
+    options,
+    stopTurn,
+    config,
+    deadline,
   );
-  const threshold = Math.max(2, maxVisits * config.selectVisitRatio);
-  const trusted = entries.filter((entry) => entry.edge.visits >= threshold);
-  const ranked = (trusted.length > 0 ? trusted : entries)
-    .filter((entry) => entry.edge.visits > 0)
-    .sort(
-      (a, b) => b.edge.total / b.edge.visits - a.edge.total / a.edge.visits,
-    );
-
-  const searched = new Set(ranked.map((entry) => entry.candidate));
-  const order = [
-    ...ranked.map((entry) => entry.candidate),
-    ...fallback.filter((candidate) => !searched.has(candidate)),
-  ];
-
-  // 次の決定へ部分木を引き継ぐ。先頭手がverify必須なら、driverが別の手を
-  // 採用する可能性があるので引き継がない。
-  const top = ranked[0];
-  if (!config.rootHalving && top && !top.candidate.verify && top.edge.child)
-    sessions.set(options, {
-      seat,
-      turn: view.turn,
-      rev: view.rev,
-      baseline,
-      root: top.edge.child,
-    });
-  return order;
+  return raceRoot(
+    newNode(),
+    base,
+    seat,
+    stopTurn,
+    rankedMoves,
+    baseline,
+    options,
+    config,
+    iterations,
+    deadline,
+  );
 }

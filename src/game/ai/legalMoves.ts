@@ -6,7 +6,9 @@
 // 試行適用 (tryAction) で最終確認する。verifyなしの候補は
 // engineの検証と同条件で列挙しており、そのまま適用できる。
 // ============================================================
+import { cardNames } from "../../data/loader";
 import { applyGameAction, type GameAction } from "../actions";
+import type { CardFilter } from "../effects";
 import type {
   GameState,
   HolomenStack,
@@ -17,6 +19,8 @@ import type {
 } from "../types";
 import {
   canBatonTouch,
+  availableArts,
+  legalArtTargets,
   canBloom,
   canPlaySupport,
   canUseOshiSkill,
@@ -24,7 +28,9 @@ import {
   mulliganRequired,
   cardMatchesFilter,
   cheerAssignCandidates,
+  effectPickCardSelectionError,
   findStackById,
+  hasNoSwitch,
   stackColors,
   stageCount,
   effectTargetEntries,
@@ -32,6 +38,7 @@ import {
   usableGiftAbilities,
 } from "../engine";
 import { shuffledBy } from "./types";
+import { masterCardChoices } from "./masterPicks";
 
 export interface CandidateMove {
   action: GameAction;
@@ -113,6 +120,7 @@ function distinctYellPayments(
 export function enumerateTurnActions(
   s: GameState,
   seat: PlayerId,
+  tacticalActions = false,
 ): CandidateMove[] {
   if (
     s.phase !== "playing" ||
@@ -126,7 +134,7 @@ export function enumerateTurnActions(
 
   if (s.step === "main") {
     // 手札のDebut/Spotをステージに出す
-    if (stageCount(p) < 6 && p.back.length < 5)
+    if (stageCount(p) < 6)
       for (const uid of p.hand) {
         const c = cardOf(s, uid);
         if (
@@ -220,7 +228,8 @@ export function enumerateTurnActions(
       });
 
     moves.push({ action: { type: "goPerformance" } });
-    moves.push({ action: { type: "endTurn" } });
+    // パフォーマンス開始時能力はどちらの操作でも発動し、移行後なら攻撃を見送ることもできる。
+    if (!tacticalActions) moves.push({ action: { type: "endTurn" } });
   }
 
   if (s.step === "performance") {
@@ -228,12 +237,22 @@ export function enumerateTurnActions(
     for (const fromPos of ["center", "collab"] as const) {
       const usable = usableArts(s, fromPos);
       // 対象制限 (挑発/バック対象拡張/センター限定) はverifyで確認
-      for (const artIndex of usable)
-        for (const targetPos of stagePositions(opp))
+      for (const artIndex of usable) {
+        const source = p[fromPos]!;
+        const targets = tacticalActions
+          ? legalArtTargets(
+              s,
+              seat,
+              source,
+              availableArts(s, source)[artIndex],
+            ).map((entry) => entry.pos)
+          : stagePositions(opp);
+        for (const targetPos of targets)
           moves.push({
             action: { type: "useArts", fromPos, artIndex, targetPos },
-            verify: true,
+            verify: !tacticalActions,
           });
+      }
     }
     moves.push({ action: { type: "endTurn" } });
   }
@@ -327,50 +346,356 @@ function effectTargetCandidates(
     }));
 }
 
+/** pickGroups / sameNameGroups 条件を満たす合法な組合せを1件構築する。 */
+function findGroupPick(
+  s: GameState,
+  seat: PlayerId,
+  eligible: readonly string[],
+  groups: readonly { filter: CardFilter; max: number }[],
+  targetCount: number,
+  sameNameGroups: readonly number[] | undefined,
+  distinctPick: boolean,
+): string[] | null {
+  if (targetCount === 0) return [];
+  if (eligible.length < targetCount) return null;
+  const maxTotal = groups.reduce((sum, g) => sum + g.max, 0);
+  if (targetCount > maxTotal) return null;
+  const matchingGroups = eligible.map((uid) =>
+    groups.flatMap((group, index) =>
+      cardMatchesFilter(s, seat, uid, group.filter) ? [index] : [],
+    ),
+  );
+  const counts = new Array<number>(groups.length).fill(0);
+  const chosen: string[] = [];
+  const usedNames = new Set<string>();
+  let steps = 0;
+  const STEP_LIMIT = 4000;
+
+  const rec = (
+    idx: number,
+    commonNames: string[] | null,
+  ): boolean => {
+    if (chosen.length === targetCount) return true;
+    if (idx >= eligible.length || chosen.length + (eligible.length - idx) < targetCount)
+      return false;
+    if (++steps > STEP_LIMIT) return false;
+
+    const uid = eligible[idx]!;
+    const card = cardOf(s, uid);
+    if (!distinctPick || !usedNames.has(card.name)) {
+      for (const g of matchingGroups[idx]!) {
+        if (counts[g]! >= groups[g]!.max) continue;
+        let nextCommon = commonNames;
+        if (sameNameGroups?.includes(g)) {
+          const names = cardNames(card);
+          nextCommon =
+            commonNames === null
+              ? names
+              : commonNames.filter((n) => names.includes(n));
+          if (nextCommon.length === 0) continue;
+        }
+        counts[g]!++;
+        chosen.push(uid);
+        if (distinctPick) usedNames.add(card.name);
+        if (rec(idx + 1, nextCommon)) return true;
+        if (distinctPick) usedNames.delete(card.name);
+        chosen.pop();
+        counts[g]!--;
+      }
+    }
+    return rec(idx + 1, commonNames);
+  };
+
+  return rec(0, null) ? [...chosen] : null;
+}
+
+/** cheerTargetGroups の各枠に順に適合するエールの組合せを1件構築する。 */
+function findOrderedCheerGroupPick(
+  s: GameState,
+  seat: PlayerId,
+  prompt: Extract<Prompt, { type: "effectPickCard" }>,
+  eligible: readonly string[],
+  targetCount: number,
+): string[] | null {
+  const groups = prompt.cheerTargetGroups;
+  if (!groups || targetCount === 0) return targetCount === 0 ? [] : null;
+  if (groups.length < targetCount || eligible.length < targetCount) return null;
+  const chosen: string[] = [];
+  const used = new Set<string>();
+  const rec = (slot: number): boolean => {
+    if (slot === targetCount)
+      return effectPickCardSelectionError(s, seat, prompt, chosen) === null;
+    const filter = groups[slot];
+    for (const uid of eligible) {
+      if (used.has(uid)) continue;
+      if (
+        cheerAssignCandidates(s, {
+          type: "cheerAssign",
+          player: seat,
+          yellUid: uid,
+          reason: "effect",
+          ctx: prompt.ctx,
+          filter,
+          targetPlayer: prompt.cheerTargetPlayer,
+        }).length === 0
+      )
+        continue;
+      used.add(uid);
+      chosen.push(uid);
+      if (rec(slot + 1)) return true;
+      chosen.pop();
+      used.delete(uid);
+    }
+    return false;
+  };
+  return rec(0) ? [...chosen] : null;
+}
+
+/** dest==="cheerAssign" で移動制約 (requireYellTransfer / sameTarget / perTargetMax / distinctCheerTargets) を満たす選択を1件構築する。 */
+function findValidCheerAssignPick(
+  s: GameState,
+  seat: PlayerId,
+  prompt: Extract<Prompt, { type: "effectPickCard" }>,
+  order: readonly string[],
+  targetCount: number,
+): string[] | null {
+  if (targetCount === 0)
+    return effectPickCardSelectionError(s, seat, prompt, []) === null
+      ? []
+      : null;
+  if (order.length < targetCount) return null;
+  const owner = s.players[prompt.yellOwner ?? seat];
+  const originByUid = new Map<string, number>();
+  if (prompt.from === "stageYells") {
+    for (const { st } of stacksOf(owner))
+      for (const u of st.yells) originByUid.set(u, st.id);
+  }
+  const canTransfer = (uid: string) => {
+    const originId = originByUid.get(uid);
+    const cands = cheerAssignCandidates(s, {
+      type: "cheerAssign",
+      player: seat,
+      yellUid: uid,
+      reason: "effect",
+      ctx: prompt.ctx,
+      filter: prompt.targetFilter,
+      targetPlayer: prompt.cheerTargetPlayer,
+    });
+    return originId === undefined
+      ? cands.length > 0
+      : cands.some(({ stack }) => stack.id !== originId);
+  };
+  const prioritized = prompt.requireYellTransfer
+    ? [...order.filter(canTransfer), ...order.filter((u) => !canTransfer(u))]
+    : [...order];
+  const chosen: string[] = [];
+  let attempts = 0;
+  const rec = (start: number): boolean => {
+    if (attempts > 256) return false;
+    if (chosen.length === targetCount) {
+      attempts++;
+      return effectPickCardSelectionError(s, seat, prompt, chosen) === null;
+    }
+    if (prioritized.length - start < targetCount - chosen.length) return false;
+    for (let i = start; i < prioritized.length; i++) {
+      chosen.push(prioritized[i]!);
+      if (rec(i + 1)) return true;
+      chosen.pop();
+    }
+    return false;
+  };
+  return rec(0) ? [...chosen] : null;
+}
+
 function effectPickCandidates(
   s: GameState,
   seat: PlayerId,
   prompt: Extract<Prompt, { type: "effectPickCard" }>,
   rng: () => number,
 ): CandidateMove[] {
-  let eligible = prompt.uids.filter(
+  const eligible = prompt.uids.filter(
     (uid) =>
       !prompt.pickFilter || cardMatchesFilter(s, seat, uid, prompt.pickFilter),
   );
-  if (prompt.pickFilter?.distinctPick) {
+  const dedupeByName = (list: readonly string[]): string[] => {
     const names = new Set<string>();
-    eligible = eligible.filter((uid) => {
+    return list.filter((uid) => {
       const name = cardOf(s, uid).name;
       if (names.has(name)) return false;
       names.add(name);
       return true;
     });
-  }
+  };
+  const samplePool = prompt.pickFilter?.distinctPick
+    ? dedupeByName(eligible)
+    : eligible;
   const min = prompt.zeroOrMin !== undefined ? 0 : prompt.pickMin;
+  const maxPick =
+    prompt.dest === "stage"
+      ? Math.min(prompt.pickMax, Math.max(0, 6 - stageCount(s.players[seat])))
+      : prompt.pickMax;
+  const preserveOrder = !!(
+    prompt.orderMatters ||
+    prompt.orderOnly ||
+    prompt.cheerTargetGroups
+  );
   const selections = pickSamples(
-    eligible,
+    samplePool,
     min,
-    prompt.pickMax,
+    maxPick,
     rng,
-    !!prompt.orderMatters,
+    preserveOrder,
   ).filter(
     (uids) =>
       prompt.zeroOrMin === undefined ||
       uids.length === 0 ||
       uids.length >= prompt.zeroOrMin,
   );
+  // distinctPick でも同名別カード (Debut と 1st/2nd など) を選べるよう、シャッフル順の重複除去も混ぜる
+  if (prompt.pickFilter?.distinctPick && samplePool.length < eligible.length) {
+    const altPool = dedupeByName(shuffledBy(eligible, rng));
+    for (const sample of pickSamples(
+      altPool,
+      min,
+      maxPick,
+      rng,
+      preserveOrder,
+    )) {
+      if (
+        prompt.zeroOrMin === undefined ||
+        sample.length === 0 ||
+        sample.length >= prompt.zeroOrMin
+      )
+        selections.push(sample);
+    }
+  }
+  if (prompt.pickGroups) {
+    const reqMin = prompt.zeroOrMin ?? prompt.pickMin;
+    const maxTarget = Math.min(maxPick, eligible.length);
+    for (const order of [eligible, shuffledBy(eligible, rng)]) {
+      for (let k = maxTarget; k >= reqMin; k--) {
+        const picked = findGroupPick(
+          s,
+          seat,
+          order,
+          prompt.pickGroups,
+          k,
+          prompt.sameNameGroups,
+          !!prompt.pickFilter?.distinctPick,
+        );
+        if (picked) {
+          selections.push(picked);
+          break;
+        }
+      }
+    }
+  }
   if (prompt.uidPickGroups) {
-    const grouped = prompt.uidPickGroups.flatMap((group) =>
-      group.uids
-        .filter((uid) => eligible.includes(uid))
-        .slice(0, group.pickMin),
+    const reqMin = prompt.zeroOrMin ?? prompt.pickMin;
+    const groups = prompt.uidPickGroups;
+    const groupSets = groups.map((g) => new Set(g.uids));
+    // グループに属するUIDを先頭に並べて、制約のある選択を優先探索する
+    const constrained = eligible.filter((u) =>
+      groupSets.some((set) => set.has(u)),
     );
-    if (
-      new Set(grouped).size === grouped.length &&
-      grouped.length >= prompt.pickMin &&
-      grouped.length <= prompt.pickMax
-    )
-      selections.push(grouped);
+    const unconstrained = eligible.filter(
+      (u) => !groupSets.some((set) => set.has(u)),
+    );
+    const ordered = [...constrained, ...unconstrained];
+    const memberships = ordered.map((u) =>
+      groupSets.reduce<number[]>((acc, set, gi) => {
+        if (set.has(u)) acc.push(gi);
+        return acc;
+      }, []),
+    );
+    const names = ordered.map((u) => cardOf(s, u).name);
+    // suffix[idx][gi] = ordered[idx..] のうちグループ gi に属する枚数
+    const suffix: number[][] = Array.from(
+      { length: ordered.length + 1 },
+      () => groups.map(() => 0),
+    );
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      for (let gi = 0; gi < groups.length; gi++)
+        suffix[i]![gi] = suffix[i + 1]![gi]!;
+      for (const gi of memberships[i]!) suffix[i]![gi]++;
+    }
+    const distinct = !!prompt.pickFilter?.distinctPick;
+    const groupCounts = groups.map(() => 0);
+    const chosen: string[] = [];
+    const chosenNames = new Set<string>();
+    let nodes = 0;
+    let found: string[] | null = null;
+    const search = (idx: number): boolean => {
+      if (nodes++ > 4000) return false;
+      if (
+        chosen.length >= reqMin &&
+        chosen.length <= maxPick &&
+        groups.every((g, gi) => groupCounts[gi]! >= g.pickMin) &&
+        effectPickCardSelectionError(s, seat, prompt, chosen) === null
+      ) {
+        found = [...chosen];
+        return true;
+      }
+      if (idx >= ordered.length || chosen.length >= maxPick) return false;
+      if (chosen.length + (ordered.length - idx) < reqMin) return false;
+      for (let gi = 0; gi < groups.length; gi++) {
+        if (groupCounts[gi]! + suffix[idx]![gi]! < groups[gi]!.pickMin)
+          return false;
+      }
+      const uid = ordered[idx]!;
+      const name = names[idx]!;
+      const mem = memberships[idx]!;
+      const canInclude =
+        (!distinct || !chosenNames.has(name)) &&
+        mem.every((gi) => groupCounts[gi]! < groups[gi]!.pickMax);
+      if (canInclude) {
+        chosen.push(uid);
+        if (distinct) chosenNames.add(name);
+        for (const gi of mem) groupCounts[gi]++;
+        if (search(idx + 1)) return true;
+        for (const gi of mem) groupCounts[gi]--;
+        if (distinct) chosenNames.delete(name);
+        chosen.pop();
+      }
+      return search(idx + 1);
+    };
+    search(0);
+    if (found) selections.push(found);
+  }
+  if (prompt.dest === "cheerAssign" && prompt.cheerTargetGroups) {
+    const reqMin = prompt.zeroOrMin ?? prompt.pickMin;
+    const maxTarget = Math.min(
+      maxPick,
+      eligible.length,
+      prompt.cheerTargetGroups.length,
+    );
+    for (const order of [eligible, shuffledBy(eligible, rng)]) {
+      for (let k = maxTarget; k >= reqMin; k--) {
+        const picked = findOrderedCheerGroupPick(s, seat, prompt, order, k);
+        if (picked) {
+          selections.push(picked);
+          break;
+        }
+      }
+    }
+  } else if (
+    prompt.dest === "cheerAssign" &&
+    (prompt.requireYellTransfer ||
+      prompt.sameTarget ||
+      prompt.perTargetMax !== undefined ||
+      prompt.distinctCheerTargets)
+  ) {
+    const reqMin = prompt.zeroOrMin ?? prompt.pickMin;
+    const maxTarget = Math.min(maxPick, eligible.length);
+    for (const order of [eligible, shuffledBy(eligible, rng)]) {
+      for (let k = maxTarget; k >= reqMin; k--) {
+        const picked = findValidCheerAssignPick(s, seat, prompt, order, k);
+        if (picked) {
+          selections.push(picked);
+          break;
+        }
+      }
+    }
   }
   // グループ割当・同名制約はverify (クローン試行) が最終判定する
   return selections.map((uids) => ({
@@ -420,7 +745,7 @@ export function promptCandidates(
         }));
     case "placeBack": {
       const moves: CandidateMove[] = [];
-      if (stageCount(p) < 6 && p.back.length < 5)
+      if (stageCount(p) < 6)
         for (const uid of p.hand) {
           const c = cardOf(s, uid);
           if (
@@ -442,11 +767,15 @@ export function promptCandidates(
       return cheerAssignCandidates(s, prompt).map(({ pos }) => ({
         action: { type: "resolveCheerAssign", pos },
       }));
-    case "chooseCenter":
-      return p.back.map((_, backIndex) => ({
-        action: { type: "resolveChooseCenter", backIndex },
-        verify: true,
-      }));
+    case "chooseCenter": {
+      const hasActive = p.back.some((b) => !b.resting && !hasNoSwitch(s, b));
+      return p.back
+        .map((b, backIndex) => ({ b, backIndex }))
+        .filter(({ b }) => !hasNoSwitch(s, b) && (!hasActive || !b.resting))
+        .map(({ backIndex }) => ({
+          action: { type: "resolveChooseCenter", backIndex },
+        }));
+    }
     case "ruleAbilityChoice":
       return prompt.choices.map((choice) => ({
         action: { type: "resolveRuleAbilityChoice", id: choice.id },
@@ -524,7 +853,17 @@ export function enumerateCandidates(
   s: GameState,
   seat: PlayerId,
   rng: () => number,
+  tacticalPicks = false,
+  tacticalActions = tacticalPicks,
 ): CandidateMove[] {
-  if (s.prompts.length > 0) return promptCandidates(s, seat, rng);
-  return enumerateTurnActions(s, seat);
+  const prompt = s.prompts[0];
+  if (!prompt) return enumerateTurnActions(s, seat, tacticalActions);
+  const moves = promptCandidates(s, seat, rng);
+  if (
+    tacticalPicks &&
+    prompt.player === seat &&
+    (prompt.type === "effectPickCard" || prompt.type === "effectArchiveHand")
+  )
+    return masterCardChoices(s, seat, prompt, moves);
+  return moves;
 }

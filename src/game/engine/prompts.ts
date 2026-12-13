@@ -1,5 +1,8 @@
 // ゲーム状態とルールの処理：prompts。
+import { cardNames } from "../../data/loader";
 import type { CardFilter, Op } from "../effects";
+import { JANKEN_HANDS, jankenOutcome, jankenRevealText } from "./janken";
+import { queueAnimationDelay, resultTiming } from "./animation";
 import type {
   GameState,
   PlayerId,
@@ -7,9 +10,9 @@ import type {
   Prompt,
   JankenHand,
 } from "../types";
-import { stackColors, cardMatchesFilter } from "./conditions";
-import { cheerAssignCandidates } from "./costs";
-import { cardLogLabel, log, logPrivate } from "./logging";
+import { stackColors, cardMatchesFilter, yellUnits } from "./conditions";
+import { canAssignSelectedCheer } from "./costs";
+import { cardLogLabel, EFFECT_DECLINED_TEXT, log, logPrivate } from "./logging";
 import {
   runTriggerAbility,
   advance,
@@ -17,15 +20,14 @@ import {
   applyToStack,
   queueSpecialDamage,
   runOps,
-  distinctCheerTargetsPayable,
-  cheerAssignCapacity,
   archiveRedirectTargets,
   rememberHolomen,
   dropIfEmptyStack,
   countDeckArchived,
   queueYellArchivedReactive,
-  isYellTransferOnlySupport,
+  putInArchive,
   hasAttachTarget,
+  maximalMascotAttachmentTargets,
   effectAttachTargetError,
   effectTargetEntries,
   resetAttachedCardUsage,
@@ -37,7 +39,7 @@ import {
   findStackById,
   cardOf,
   allStacks,
-  stageCount,
+  remainingStageSlots,
   newStack,
   topCard,
   holomenOf,
@@ -45,9 +47,9 @@ import {
   positionedHolomenName,
   posLabel,
   other,
+  isSupportAbilitySource,
 } from "./state";
 import {
-  collectYellArchivedTriggerAbilities,
   collectAllyPlayedOps,
   collectYellArchivedTriggerOps,
   collectBloomTriggerAbilities,
@@ -69,15 +71,9 @@ export function resolveTriggerAbilityChoice(
     prompt.player !== pid
   )
     throw new Error("現在この能力は選べません");
-  const selectedIndex = prompt.abilities.findIndex(
-    (ability) => ability.id === id,
-  );
-  if (selectedIndex < 0) throw new Error("選んだ能力が見つかりません");
-  const selected = prompt.abilities[selectedIndex];
-  // 旧保存に同じIDの複数の誘発があっても、選んだ1件だけを解決する。
-  const remaining = prompt.abilities.filter(
-    (_, index) => index !== selectedIndex,
-  );
+  const selected = prompt.abilities.find((ability) => ability.id === id);
+  if (!selected) throw new Error("選んだ能力が見つかりません");
+  const remaining = prompt.abilities.filter((ability) => ability.id !== id);
   s.prompts.shift();
   prompt.ctx.rest.unshift({
     t: "continueTriggerAbilities",
@@ -141,10 +137,12 @@ export function resolveEffectTarget(
   if (prompt.apply.t !== "special")
     applyToStack(s, prompt.ctx, entry, prompt.apply);
   prompt.chosen.push({ player: targetPlayer, stackId: st.id });
-  if (
-    prompt.chosen.length >= prompt.count ||
-    (!prompt.damageAllocation && prompt.chosen.length >= candidates.length)
-  ) {
+  const hasMoreChoices =
+    prompt.damageAllocation ||
+    effectTargetEntries(s, prompt).some(
+      (e) => !prompt.chosen.some((c) => c.stackId === e.stack.id),
+    );
+  if (prompt.chosen.length >= prompt.count || !hasMoreChoices) {
     s.prompts.shift();
     if (prompt.apply.t === "special") {
       const amounts: Record<number, number> = {};
@@ -178,12 +176,17 @@ function validGroupPick(
   const rec = (i: number): boolean => {
     if (i === uids.length) {
       if (sameNameGroups) {
-        // 指定グループに割り当てたカードはすべて同じカード名であること
-        const names = new Set<string>();
-        uids.forEach((u, j) => {
-          if (sameNameGroups.includes(assign[j])) names.add(cardOf(s, u).name);
-        });
-        if (names.size > 1) return false;
+        // 指定グループに割り当てたカードは共通のカード名 (別名含む) を持つこと
+        let commonNames: string[] | null = null;
+        for (let j = 0; j < uids.length; j++) {
+          if (!sameNameGroups.includes(assign[j])) continue;
+          const names = cardNames(cardOf(s, uids[j]));
+          commonNames =
+            commonNames === null
+              ? names
+              : commonNames.filter((n) => names.includes(n));
+        }
+        if (commonNames !== null && commonNames.length === 0) return false;
       }
       return true;
     }
@@ -201,6 +204,30 @@ function validGroupPick(
   return rec(0);
 }
 
+function cheerAssignmentsForPick(
+  prompt: Extract<Prompt, { type: "effectPickCard" }>,
+  uids: readonly string[],
+): Extract<Prompt, { type: "cheerAssign" }>[] {
+  return uids.map((yellUid, i) => ({
+    type: "cheerAssign",
+    player: prompt.player,
+    yellUid,
+    reason: "effect",
+    filter: prompt.cheerTargetGroups?.[i] ?? prompt.targetFilter,
+    targetPlayer: prompt.cheerTargetPlayer,
+    perTargetMax: prompt.perTargetMax,
+    sameTarget: prompt.sameTarget,
+    distinctTargets: prompt.distinctCheerTargets,
+    requireYellTransfer:
+      (prompt.requireYellTransfer && i === uids.length - 1) || undefined,
+    excludedTargetStackIds:
+      prompt.from === "downed" && prompt.ctx.downedStackId !== undefined
+        ? [prompt.ctx.downedStackId]
+        : undefined,
+    ctx: prompt.ctx,
+  }));
+}
+
 /** UI・通信境界・解決器で共用する、カード選択の純粋な合法性検査。 */
 export function effectPickCardSelectionError(
   s: GameState,
@@ -210,6 +237,11 @@ export function effectPickCardSelectionError(
 ): string | null {
   if (uids.length > prompt.pickMax)
     return `選べるのは${prompt.pickMax}枚までです`;
+  if (
+    prompt.dest === "stage" &&
+    uids.length > remainingStageSlots(s.players[pid])
+  )
+    return "ステージの空き人数を超えています";
   if (
     uids.length < prompt.pickMin &&
     !(prompt.zeroOrMin !== undefined && uids.length === 0)
@@ -247,6 +279,15 @@ export function effectPickCardSelectionError(
     })
   )
     return "選んだカードの組み合わせが領域ごとの枚数条件に合いません";
+  if (prompt.dest === "cheerAssign") {
+    if (
+      prompt.cheerTargetGroups &&
+      prompt.cheerTargetGroups.length < uids.length
+    )
+      return "選択順に対応する送り先条件が不足しています";
+    if (!canAssignSelectedCheer(s, cheerAssignmentsForPick(prompt, uids)))
+      return "選んだエールを指定された条件で最後まで送れません";
+  }
   return null;
 }
 
@@ -323,59 +364,6 @@ export function resolveEffectPickCard(
     advance(s);
     return;
   }
-  if (
-    prompt.dest === "cheerAssign" &&
-    uids.length > 0 &&
-    prompt.cheerTargetGroups
-  ) {
-    if (prompt.cheerTargetGroups.length < uids.length)
-      throw new Error("選択順に対応する送り先条件が不足しています");
-    const invalidGroup = uids.some(
-      (yellUid, index) =>
-        cheerAssignCandidates(s, {
-          type: "cheerAssign",
-          player: pid,
-          yellUid,
-          reason: "effect",
-          ctx: prompt.ctx,
-          filter: prompt.cheerTargetGroups![index],
-          targetPlayer: prompt.cheerTargetPlayer,
-        }).length === 0,
-    );
-    if (invalidGroup)
-      throw new Error("選んだエールを指定された対象へ送れません");
-    if (
-      prompt.distinctCheerTargets &&
-      !distinctCheerTargetsPayable(
-        s,
-        pid,
-        prompt.cheerTargetGroups.slice(0, uids.length),
-        prompt.ctx,
-        prompt.cheerTargetPlayer,
-      )
-    )
-      throw new Error("各条件では異なるホロメンを選ぶ必要があります");
-  }
-  if (
-    prompt.dest === "cheerAssign" &&
-    uids.length > 0 &&
-    !prompt.cheerTargetGroups
-  ) {
-    const previewPrompt: Extract<Prompt, { type: "cheerAssign" }> = {
-      type: "cheerAssign",
-      player: pid,
-      yellUid: uids[0],
-      reason: "effect",
-      ctx: prompt.ctx,
-      filter: prompt.targetFilter,
-      targetPlayer: prompt.cheerTargetPlayer,
-      perTargetMax: prompt.perTargetMax,
-      sameTarget: prompt.sameTarget,
-    };
-    const capacity = cheerAssignCapacity(s, previewPrompt);
-    if (uids.length > capacity)
-      throw new Error("選んだエールを送れるホロメンがいません");
-  }
   const p = s.players[pid];
   const redirectedSupports: {
     uid: string;
@@ -392,7 +380,6 @@ export function resolveEffectPickCard(
     }
   }
   s.prompts.shift();
-  if (finishesRevealed) prompt.ctx.revealedHistory = true;
 
   // 付与カードは成功まで元の領域に残す (5.17.3.4)。
   const attachSource: Extract<Prompt, { type: "effectAttach" }>["source"] =
@@ -408,6 +395,8 @@ export function resolveEffectPickCard(
       : undefined;
   // 選択元から取り除く
   const yellOrigins: Record<string, number> = {};
+  const transferFromStage =
+    prompt.from === "stageSupports" && prompt.dest === "attach";
   const removeFrom = (zone: string[]) =>
     attachSource ? zone : zone.filter((u) => !uids.includes(u));
   if (prompt.from === "deck") p.deck = removeFrom(p.deck);
@@ -418,14 +407,27 @@ export function resolveEffectPickCard(
   else if (prompt.from === "hand") p.hand = removeFrom(p.hand);
   else if (prompt.from === "stageYells") {
     const ownerP = s.players[prompt.yellOwner ?? pid];
+    if (prompt.dest === "archive")
+      prompt.ctx.milledYellUnits = allStacks(ownerP).reduce(
+        (sum, { stack }) =>
+          sum +
+          yellUnits(
+            s,
+            stack,
+            stack.yells.filter((uid) => uids.includes(uid)),
+          ),
+        0,
+      );
     for (const { stack } of allStacks(ownerP)) {
       // 付け替え先が元と同じホロメンだった時に「何もしない」と判定できるよう、
       // 取り外す前に元の持ち主を覚えておく (5.17.4.1)。
       for (const uid of stack.yells)
         if (uids.includes(uid)) yellOrigins[uid] = stack.id;
-      stack.yells = stack.yells.filter((u) => !uids.includes(u));
+      // 付け替えは送り先を選ぶまで元のホロメンに残す (5.17.4.2)。
+      if (prompt.dest !== "cheerAssign")
+        stack.yells = stack.yells.filter((u) => !uids.includes(u));
     }
-  } else if (prompt.from === "stageSupports") {
+  } else if (prompt.from === "stageSupports" && !transferFromStage) {
     const ownerP = s.players[prompt.supportOwner ?? pid];
     for (const { stack } of allStacks(ownerP))
       stack.supports = stack.supports.filter((u) => !uids.includes(u));
@@ -440,27 +442,38 @@ export function resolveEffectPickCard(
       ? findStackById(s, prompt.ctx.downedStackId)
       : null;
     if (live) {
-      const yellAbilities =
-        live.stack.yells.length > 0 &&
-        live.stack.cards.every((u) => uids.includes(u))
-          ? collectYellArchivedTriggerAbilities(s, live.player)
-          : [];
       rememberHolomen(s, live.player, live.pos, live.stack);
       live.stack.cards = live.stack.cards.filter((u) => !uids.includes(u));
       live.stack.yells = live.stack.yells.filter((u) => !uids.includes(u));
       live.stack.supports = live.stack.supports.filter(
         (u) => !uids.includes(u),
       );
-      dropIfEmptyStack(s, live.stack.id, prompt.ctx, yellAbilities);
+      dropIfEmptyStack(s, live.stack.id, prompt.ctx);
     }
   } else if (prompt.from === "holo") p.holoPower = removeFrom(p.holoPower);
 
   const names = uids.map((u) => cardLogLabel(s, u)).join("、");
+  // 4.1.5.1: 公開領域から持ち主が決めた順に戻す時は、順を他の視点に渡さない。
+  const privateReturnOrder =
+    uids.length > 1 &&
+    ((prompt.dest === "cheerDeck" &&
+      ((prompt.from === "stageYells" && (prompt.yellOwner ?? pid) === pid) ||
+        (prompt.from === "archive" &&
+          (prompt.archiveOwner ?? pid) === pid &&
+          !!prompt.orderMatters))) ||
+      ((prompt.dest === "deck" ||
+        prompt.dest === "deckBottom" ||
+        prompt.dest === "deckTop") &&
+        (prompt.from === "stacked" ||
+          (prompt.from === "archive" &&
+            (prompt.archiveOwner ?? pid) === pid &&
+            !!prompt.orderMatters))));
   const restForOrder =
     prompt.restOrder && (prompt.restTo === "bottom" || prompt.restTo === "top")
       ? prompt.uids.filter((uid) => !uids.includes(uid))
       : [];
   const queuesOrderPrompt = restForOrder.length > 1;
+  if (finishesRevealed && !queuesOrderPrompt) prompt.ctx.revealedHistory = true;
 
   // 行き先
   let cheerAssignQueued = false;
@@ -486,18 +499,6 @@ export function resolveEffectPickCard(
       prompt.ctx.boundStackId = undefined;
       prompt.ctx.boundStackIds = [];
       for (const uid of uids) {
-        if (stageCount(p) >= 6 || p.back.length >= 5) {
-          if (prompt.from === "deck") p.deck.push(uid);
-          else if (prompt.from === "archive") p.archive.push(uid);
-          else if (prompt.from === "hand") p.hand.push(uid);
-          movedUids = movedUids.filter((picked) => picked !== uid);
-          log(
-            s,
-            pid,
-            `ステージが満杯のため${cardOf(s, uid).name}は元の領域に残りました`,
-          );
-          continue;
-        }
         const played = newStack(s, uid, s.turn);
         p.back.push(played);
         prompt.ctx.boundStackId ??= played.id;
@@ -505,7 +506,7 @@ export function resolveEffectPickCard(
         log(
           s,
           pid,
-          `${cardOf(s, uid).name}をバック${p.back.length}に出しました`,
+          `${cardLogLabel(s, uid)}をバック${p.back.length}に出しました`,
         );
         enteredOps.push(...collectAllyPlayedOps(s, pid, played));
       }
@@ -516,18 +517,43 @@ export function resolveEffectPickCard(
       // エールは所有者のエールデッキ(下)に戻す (相手のエールを戻す効果に対応)
       const ownerP = s.players[prompt.yellOwner ?? pid];
       ownerP.cheerDeck.push(...uids);
-      if (uids.length > 0) log(s, pid, `${names}をエールデッキに戻しました`);
+      if (privateReturnOrder)
+        logPrivate(
+          s,
+          pid,
+          `${names}をエールデッキに戻しました`,
+          `エール${uids.length}枚をエールデッキの下に戻しました`,
+        );
+      else if (uids.length > 0)
+        log(s, pid, `${names}をエールデッキに戻しました`);
       break;
     }
     case "deck":
       p.deck.push(...uids);
-      if (uids.length > 0) log(s, pid, `${names}をデッキに戻しました`);
+      if (privateReturnOrder)
+        logPrivate(
+          s,
+          pid,
+          `${names}をデッキに戻しました`,
+          `${uids.length}枚をデッキに戻しました`,
+        );
+      else if (uids.length > 0) log(s, pid, `${names}をデッキに戻しました`);
       break;
     case "deckBottom":
-      p.deck.push(...uids);
+      (prompt.from === "archive" && prompt.archiveOwner !== undefined
+        ? s.players[prompt.archiveOwner]
+        : p
+      ).deck.push(...uids);
       if (uids.length > 0) {
         if (prompt.revealSelection)
           log(s, pid, `${names}を公開し、デッキの下に戻しました`);
+        else if (privateReturnOrder)
+          logPrivate(
+            s,
+            pid,
+            `${names}をデッキの下に戻しました`,
+            `${uids.length}枚をデッキの下に戻しました`,
+          );
         else log(s, pid, `${uids.length}枚をデッキの下に戻しました`);
       }
       break;
@@ -536,6 +562,13 @@ export function resolveEffectPickCard(
       if (uids.length > 0) {
         if (prompt.revealSelection)
           log(s, pid, `${names}を公開し、デッキの上に戻しました`);
+        else if (privateReturnOrder)
+          logPrivate(
+            s,
+            pid,
+            `${names}をデッキの上に戻しました`,
+            `${uids.length}枚をデッキの上に戻しました`,
+          );
         else log(s, pid, `${uids.length}枚をデッキの上に戻しました`);
       }
       break;
@@ -557,7 +590,7 @@ export function resolveEffectPickCard(
       const redirected = new Set(redirectedSupports.map((x) => x.uid));
       const archived = uids.filter((uid) => !redirected.has(uid));
       movedToArchiveUids = archived;
-      destP.archive.push(...archived);
+      putInArchive(s, destP, archived, prompt.from === "holo");
       if (prompt.from === "deck") countDeckArchived(s, pid, archived.length);
       if (archived.length > 0) {
         log(
@@ -574,6 +607,9 @@ export function resolveEffectPickCard(
           prompt.ctx.rest.unshift(
             ...collectYellArchivedTriggerOps(s, yellOwner),
           );
+        } else if (prompt.from === "cheer") {
+          queueYellArchivedReactive(s, prompt.ctx, archived);
+          prompt.ctx.rest.unshift(...collectYellArchivedTriggerOps(s, pid));
         }
       }
       break;
@@ -628,26 +664,10 @@ export function resolveEffectPickCard(
     }
     case "cheerAssign": {
       // 一括送付中は誘発を待機させ、最後の送付・残りカード返却後に続きを再開する。
-      uids.forEach((yellUid, i) => {
+      cheerAssignmentsForPick(prompt, uids).forEach((assignment, i) => {
         pushPrompt(s, {
-          type: "cheerAssign",
-          player: pid,
-          yellUid,
-          reason: "effect",
-          filter: prompt.cheerTargetGroups?.[i] ?? prompt.targetFilter,
-          targetPlayer: prompt.cheerTargetPlayer,
-          perTargetMax: prompt.perTargetMax,
-          sameTarget: prompt.sameTarget,
-          distinctTargets: prompt.distinctCheerTargets,
-          originStackId: yellOrigins[yellUid],
-          excludedTargetStackIds:
-            prompt.from === "downed" && prompt.ctx.downedStackId !== undefined
-              ? [prompt.ctx.downedStackId]
-              : prompt.from === "stageYells" &&
-                  isYellTransferOnlySupport(s, prompt.ctx)
-                ? [yellOrigins[yellUid]]
-                : undefined,
-          ctx: prompt.ctx,
+          ...assignment,
+          originStackId: yellOrigins[assignment.yellUid],
           resume: i === uids.length - 1 && !queuesOrderPrompt,
         });
       });
@@ -673,48 +693,54 @@ export function resolveEffectPickCard(
         prompt.ctx?.sourceStackId !== undefined
           ? prompt.ctx.sourceStackId
           : undefined;
-      const attachables: string[] = [];
+      const attachables: Extract<Prompt, { type: "effectAttach" }>[] = [];
       for (const uid of uids) {
         const c = cardOf(s, uid);
+        const origin = transferFromStage
+          ? allStacks(s.players[prompt.supportOwner ?? pid]).find(({ stack }) =>
+              stack.supports.includes(uid),
+            )
+          : undefined;
+        if (transferFromStage && !origin)
+          throw new Error("付け替えるカードが元のホロメンに付いていません");
         const preview: Extract<Prompt, { type: "effectAttach" }> = {
           type: "effectAttach",
           player: pid,
           uid,
+          source: attachSource,
+          supportOriginStackId: origin?.stack.id,
+          sameTarget: prompt.sameTarget,
           targetNames: attachNames,
           targetFilter: prompt.targetFilter,
           excludeStackId,
           ctx: prompt.ctx,
         };
         const ok = c.cardType === "support" && hasAttachTarget(s, preview);
-        if (ok) attachables.push(uid);
+        if (ok) attachables.push(preview);
         else {
-          if (!attachSource) p.archive.push(uid);
+          const stays = attachSource || origin;
+          if (!stays) putInArchive(s, p, [uid]);
           movedUids = movedUids.filter((picked) => picked !== uid);
           log(
             s,
             pid,
-            `${c.name}は付けられる対象がいないため${attachSource ? "元の領域に残りました" : "アーカイブしました"}`,
+            `${c.name}は付けられる対象がいないため${stays ? "元の領域に残りました" : "アーカイブしました"}`,
           );
         }
       }
-      attachables.forEach((uid, i) => {
+      attachables.forEach((attachment, i) => {
         pushPrompt(s, {
-          type: "effectAttach",
-          player: pid,
-          uid,
-          source: attachSource,
-          sameTarget: prompt.sameTarget,
-          targetNames: attachNames,
-          targetFilter: prompt.targetFilter,
-          excludeStackId,
+          ...attachment,
           attachedFromHand:
             prompt.from === "hand" || prompt.from === "archive" || undefined,
           attachedFromArchive: prompt.from === "archive" || undefined,
           // 全プロンプトで同じctxに成功枚数を記録し、最後だけ後続Opを再開する。
-          ctx: prompt.ctx,
           resume: !queuesOrderPrompt && i === attachables.length - 1,
         });
       });
+      const first = s.prompts[0] as Prompt | undefined;
+      if (first?.type === "effectAttach")
+        first.eligibleStackIds = maximalMascotAttachmentTargets(s, first);
       if (attachables.length > 0) {
         if (prompt.revealSelection === false)
           logPrivate(
@@ -732,18 +758,29 @@ export function resolveEffectPickCard(
 
   // 残り(見せたが選ばなかったカード)の扱い
   if (queuesOrderPrompt) {
+    const orderZoneName =
+      prompt.from === "cheer"
+        ? "エールデッキ"
+        : prompt.from === "holo"
+          ? "ホロパワー"
+          : "デッキ";
     pushPrompt(s, {
       type: "effectPickCard",
       player: pid,
       uids: restForOrder,
       pickMin: restForOrder.length,
       pickMax: restForOrder.length,
-      dest: prompt.restTo === "bottom" ? "deckBottom" : "deckTop",
+      dest:
+        prompt.restTo === "bottom"
+          ? prompt.from === "cheer"
+            ? "cheerDeck"
+            : "deckBottom"
+          : "deckTop",
       restTo: "none",
       from: prompt.from,
       orderOnly: prompt.restTo === "bottom" ? "bottom" : "top",
       orderMatters: true,
-      orderLabel: `残りのカードを${prompt.restTo === "bottom" ? "上から下" : "上に置く順"}に選んでください`,
+      orderLabel: `残りのカードを${orderZoneName}の${prompt.restTo === "bottom" ? "下へ置く順（上から下）" : "上へ置く順"}に選んでください`,
       preservePickedCards: true,
       revealAll: prompt.revealAll,
       ctx: prompt.ctx,
@@ -778,10 +815,15 @@ export function resolveEffectPickCard(
       if (rest.length > 0)
         log(s, pid, `残り${rest.length}枚を${zoneName}の上に戻しました`);
     } else if (prompt.restTo === "archive") {
-      p.archive.push(...rest);
+      putInArchive(s, p, rest, prompt.from === "holo");
       if (prompt.from === "deck") countDeckArchived(s, pid, rest.length);
-      if (rest.length > 0)
+      if (rest.length > 0) {
         log(s, pid, `残り${rest.length}枚をアーカイブしました`);
+        if (prompt.from === "cheer") {
+          queueYellArchivedReactive(s, prompt.ctx, rest);
+          prompt.ctx.rest.unshift(...collectYellArchivedTriggerOps(s, pid));
+        }
+      }
     }
   }
 
@@ -812,11 +854,14 @@ export function resolveEffectPickCard(
       (["deckTop", "deckBottom", "holoPower"].includes(prompt.dest)
         ? prompt.revealSelection === true
         : prompt.revealSelection !== false);
-    prompt.ctx.pickedCardsOwnerOnly = !publicSelection;
+    prompt.ctx.pickedCardsOwnerOnly = privateReturnOrder || !publicSelection;
     prompt.ctx.pickedCardsOwner = pid;
   }
   // アーカイブ行きの選択は「アーカイブしたカード/エールX枚につき」の参照用に記録
-  if (prompt.dest === "archive") prompt.ctx.milled = [...movedToArchiveUids];
+  if (prompt.dest === "archive") {
+    prompt.ctx.milled = [...movedToArchiveUids];
+    if (prompt.from !== "stageYells") prompt.ctx.milledYellUnits = undefined;
+  }
   prompt.ctx.rest.unshift(
     ...redirectedSupports.map(
       (r): Op => ({
@@ -847,20 +892,21 @@ function carryAttachmentContext(
 
 /**
  * 付け先がなくなった effectAttach プロンプトを取り除く。
- * 複数枚をまとめて付ける効果は付与先を先に予約しないため、1枚目を付けた結果
- * (マスコットは1人1枚等) 2枚目の付け先が消えることがある。付けられないカードは
- * 元の領域に残す。解決領域にある場合のみアーカイブする (5.17.3.4)。
+ * 同時付与で付けられる最大枚数を超えたカードは元の領域に残す。
+ * 解決領域にある場合のみアーカイブする (5.17.3.4)。
  */
 function dropUnattachablePrompts(s: GameState): void {
   while (s.prompts[0]?.type === "effectAttach") {
     const prompt = s.prompts[0];
+    prompt.eligibleStackIds = maximalMascotAttachmentTargets(s, prompt);
     if (hasAttachTarget(s, prompt)) return;
     s.prompts.shift();
-    if (!prompt.source) s.players[prompt.player].archive.push(prompt.uid);
+    const stays = prompt.source || prompt.supportOriginStackId !== undefined;
+    if (!stays) putInArchive(s, s.players[prompt.player], [prompt.uid]);
     log(
       s,
       prompt.player,
-      `${cardOf(s, prompt.uid).name}は付けられる対象がいないため${prompt.source ? "元の領域に残りました" : "アーカイブしました"}`,
+      `${cardOf(s, prompt.uid).name}は付けられる対象がいないため${stays ? "元の領域に残りました" : "アーカイブしました"}`,
     );
     if (prompt.ctx && prompt.resume !== false) {
       runOps(s, prompt.ctx);
@@ -870,29 +916,99 @@ function dropUnattachablePrompts(s: GameState): void {
   }
 }
 
+type AttachmentPrompt = Extract<Prompt, { type: "effectAttach" }>;
+
+export function sharedAttachmentPrompts(
+  s: GameState,
+  prompt: AttachmentPrompt,
+): AttachmentPrompt[] {
+  const group = [prompt];
+  if (!prompt.sameTarget || (prompt.ctx?.lastAttachedCount ?? 0) > 0)
+    return group;
+  for (let i = 1; group[i - 1].resume === false; i++) {
+    const next = s.prompts[i];
+    if (
+      next?.type !== "effectAttach" ||
+      !next.sameTarget ||
+      next.player !== prompt.player
+    )
+      break;
+    group.push(next);
+  }
+  return group;
+}
+
+export function effectAttachTargetEntries(
+  s: GameState,
+  prompt: AttachmentPrompt,
+) {
+  const group = sharedAttachmentPrompts(s, prompt);
+  return allStacks(s.players[prompt.player]).filter(({ pos, stack }) =>
+    group.some((candidate) => {
+      const card = cardOf(s, candidate.uid);
+      return (
+        card.cardType === "support" &&
+        effectAttachTargetError(s, candidate, pos, stack, card) === null
+      );
+    }),
+  );
+}
+
 export function resolveEffectAttach(
   s: GameState,
   pid: PlayerId,
   pos: StagePosition,
 ): void {
-  const prompt = s.prompts[0];
-  if (!prompt || prompt.type !== "effectAttach" || prompt.player !== pid)
+  const first = s.prompts[0];
+  if (!first || first.type !== "effectAttach" || first.player !== pid)
     throw new Error("現在この操作はできません");
-  const p = s.players[pid];
-  const st = getStack(p, pos);
+  const st = getStack(s.players[pid], pos);
   if (!st) throw new Error("そこにホロメンがいません");
+  const group = sharedAttachmentPrompts(s, first);
+  const eligibleIndex = group.findIndex((candidate) => {
+    const card = cardOf(s, candidate.uid);
+    return (
+      card.cardType === "support" &&
+      effectAttachTargetError(s, candidate, pos, st, card) === null
+    );
+  });
+  const prompt = group[Math.max(0, eligibleIndex)];
   const c = cardOf(s, prompt.uid);
   if (c.cardType !== "support") throw new Error("付けられないカードです");
   const err = effectAttachTargetError(s, prompt, pos, st, c);
   if (err) throw new Error(err);
-  if (prompt.source) {
+  const sameHolder = prompt.supportOriginStackId === st.id;
+  if (prompt.supportOriginStackId !== undefined) {
+    const origin = findStackById(s, prompt.supportOriginStackId)?.stack;
+    const index = origin?.supports.indexOf(prompt.uid) ?? -1;
+    if (!origin || index < 0)
+      throw new Error("付け替えるカードが元のホロメンに付いていません");
+    if (!sameHolder) origin.supports.splice(index, 1);
+  } else if (prompt.source) {
     const zone = s.players[prompt.source.player][prompt.source.zone];
     const index = zone.indexOf(prompt.uid);
     if (index < 0) throw new Error("付けるカードが元の領域にありません");
     zone.splice(index, 1);
     resetAttachedCardUsage(s, prompt.uid);
   }
-  s.prompts.shift();
+  if (eligibleIndex > 0) {
+    // 選択された付け先で付けられるカードから処理し、後続の付け先を確定する。
+    s.prompts.splice(eligibleIndex, 1);
+    if (eligibleIndex === group.length - 1)
+      group[eligibleIndex - 1].resume = prompt.resume;
+    prompt.resume = false;
+    prompt.ctx = first.ctx;
+  } else {
+    s.prompts.shift();
+  }
+  if (sameHolder) {
+    // 総合ルール5.17.4.1。同じホロメンを選んでも付与・誘発は起きない。
+    if (prompt.ctx && prompt.resume !== false) runOps(s, prompt.ctx);
+    else carryAttachmentContext(s, prompt);
+    dropUnattachablePrompts(s);
+    advance(s);
+    return;
+  }
   st.supports.push(prompt.uid);
   log(
     s,
@@ -957,7 +1073,7 @@ export function resolveEffectAttach(
   advance(s);
 }
 
-/** サイコロ演出の完了後に保留していた効果解決を再開する */
+/** 演出の完了後に保留していた効果解決を再開する */
 export function resolveAnimationDelay(s: GameState, pid: PlayerId): void {
   const prompt = s.prompts[0];
   if (!prompt || prompt.type !== "animationDelay" || prompt.player !== pid)
@@ -985,12 +1101,6 @@ export function resolveDeclareDice(
   advance(s);
 }
 
-const JANKEN_LABELS: Record<JankenHand, string> = {
-  rock: "グー",
-  scissors: "チョキ",
-  paper: "パー",
-};
-
 /** つのまきじゃんけんの手を受け付け、両者の選択後に同時公開して解決する。 */
 export function resolveJankenHand(
   s: GameState,
@@ -1000,7 +1110,7 @@ export function resolveJankenHand(
   const prompt = s.prompts[0];
   if (!prompt || prompt.type !== "jankenHand" || prompt.player !== pid)
     throw new Error("現在この操作はできません");
-  if (!(hand in JANKEN_LABELS))
+  if (!JANKEN_HANDS.includes(hand))
     throw new Error("じゃんけんの手を選んでください");
   s.prompts.shift();
 
@@ -1016,35 +1126,32 @@ export function resolveJankenHand(
 
   const mine = prompt.initiatorHand;
   if (!mine) throw new Error("先に選ばれた手を確認できません");
-  const tied = mine === hand;
-  log(
-    s,
-    prompt.initiator,
-    `${prompt.ctx.label}: じゃんけん → 自分【${JANKEN_LABELS[mine]}】 相手【${JANKEN_LABELS[hand]}】${tied ? " (あいこ)" : ""}`,
-  );
-  if (tied) {
-    pushPrompt(s, {
-      type: "jankenHand",
-      player: prompt.initiator,
-      initiator: prompt.initiator,
-      winOps: prompt.winOps,
-      ctx: prompt.ctx,
-    });
-    advance(s);
-    return;
+  const outcome = jankenOutcome(mine, hand);
+  const { ctx } = prompt;
+  log(s, prompt.initiator, jankenRevealText(ctx.label, mine, hand));
+  const revealId = s.log.at(-1)!.id;
+  if (outcome === "tie") {
+    ctx.rest.unshift({ t: "janken", winOps: prompt.winOps });
+  } else {
+    const won = outcome === "win";
+    log(
+      s,
+      prompt.initiator,
+      `${ctx.label}: じゃんけんに${won ? "勝ちました" : "負けました"}`,
+    );
+    if (won) ctx.rest.unshift(...structuredClone(prompt.winOps));
   }
-
-  const won =
-    (mine === "rock" && hand === "scissors") ||
-    (mine === "scissors" && hand === "paper") ||
-    (mine === "paper" && hand === "rock");
-  log(
-    s,
-    prompt.initiator,
-    `${prompt.ctx.label}: じゃんけんに${won ? "勝ちました" : "負けました"}`,
-  );
-  if (won) prompt.ctx.rest.unshift(...structuredClone(prompt.winOps));
-  runOps(s, prompt.ctx);
+  if (
+    !queueAnimationDelay(
+      s,
+      ctx,
+      revealId,
+      true,
+      resultTiming().duration,
+      "janken",
+    )
+  )
+    runOps(s, ctx);
   advance(s);
 }
 
@@ -1092,21 +1199,29 @@ export function resolveEffectArchiveHand(
   const p = s.players[pid];
   s.prompts.shift();
   p.hand = p.hand.filter((u) => !uids.includes(u));
-  p.archive.push(...uids);
+  putInArchive(s, p, uids);
   // 後続の「アーカイブしたカードX枚につき」等が参照できるよう記録
   prompt.ctx.milled = [...(prompt.ctx.replacementArchived ?? []), ...uids];
   prompt.ctx.replacementArchived = undefined;
-  log(s, pid, `手札${uids.length}枚をアーカイブしました`);
+  if (uids.length > 0) log(s, pid, `手札${uids.length}枚をアーカイブしました`);
   const source = prompt.ctx.sourceStackId
     ? findStackById(s, prompt.ctx.sourceStackId)
     : null;
-  if (uids.length > 0 && source?.player === pid)
-    prompt.ctx.rest.unshift({
-      t: "runTriggerAbilities",
-      player: pid,
-      abilities: collectTriggerAbilities(s, source, ["handArchived"]),
-      defer: true,
-    });
+  if (
+    uids.length > 0 &&
+    source?.player === pid &&
+    !prompt.ctx.originOshiSkill &&
+    !isSupportAbilitySource(s, prompt.ctx)
+  ) {
+    const abilities = collectTriggerAbilities(s, source, ["handArchived"]);
+    if (abilities.length > 0)
+      prompt.ctx.rest.unshift({
+        t: "runTriggerAbilities",
+        player: pid,
+        abilities,
+        defer: true,
+      });
+  }
   runOps(s, prompt.ctx);
   advance(s);
 }
@@ -1123,7 +1238,7 @@ export function resolveEffectConfirm(
   finishIncomingDamageReplacement(prompt.ctx, prompt.damageReplacementId);
   if (yes) prompt.ctx.rest.unshift(...prompt.thenOps);
   else if (prompt.elseOps) prompt.ctx.rest.unshift(...prompt.elseOps);
-  else log(s, pid, "効果の使用を見送りました");
+  else log(s, pid, EFFECT_DECLINED_TEXT);
   runOps(s, prompt.ctx);
   advance(s);
 }

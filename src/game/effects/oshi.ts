@@ -23,6 +23,10 @@ const SUPPORTED_OSHI_STAGE_SKILLS = new Set([
   "TO THE FORGE NOW",
   "魔弾の射手",
   "至福のひととき",
+  "ゲージ溜め",
+  "クールなアユンダ",
+  "知識あふれる文化人",
+  "社長の一手",
 ]);
 
 /** コラボ時の条件と処理を能力名によらず解析する。 */
@@ -50,11 +54,30 @@ export function parseOshiReactive(
   text: string | undefined,
 ): OshiReactive | null {
   if (!text) return null;
+  if (
+    normalizeText(text).includes(
+      "自分の〈獅白ぼたん〉がこのターンに使った4回目のアーツで相手のホロメンをダウンさせた時",
+    )
+  )
+    return {
+      when: "downedOpp",
+      artDamageOnly: true,
+      filter: { names: ["獅白ぼたん"] },
+      extraCond: { c: "artUseNumber", n: 4 },
+      ops: [
+        {
+          t: "ifElse",
+          cond: { c: "lifeAtLeast", n: 2 },
+          then: [{ t: "draw", n: 3 }],
+          else: [{ t: "oppLifeMinus", n: 1 }],
+        },
+      ],
+    };
   text = normalizeText(text);
-  // ヘッダ等の [] を除去する。ただし [〈A〉と〈B〉] のような名称選択括弧や
-  // [Buzzか2nd] のようなレベル選択括弧は効果本文なので残す
+  // ヘッダ ([ターンに1回], [ゲームに1回], [...限定]) のみ除去し、
+  // [〈A〉と〈B〉], [#JPか#ID], [センターホロメンとコラボホロメン] 等の本文括弧は保持する
   const t = text
-    .replace(/\[(?![^\]]*〈)(?![^\]]*(?:Buzz|Debut|1st|2nd|Spot))[^\]]*\]/g, "")
+    .replace(/\[(?:ターンに\d+回|ゲームに\d+回|[^\]]*限定)\]/g, "")
     .trim();
 
   if (
@@ -79,7 +102,7 @@ export function parseOshiReactive(
     )
   )
     return {
-      when: "selfEndStepStart",
+      when: "selfTurnEnd",
       extraCond: {
         c: "allyUsedArtThisTurn",
         names: ["音乃瀬奏"],
@@ -157,18 +180,19 @@ export function parseOshiReactive(
   // 自分のホロメンが相手のホロメンをダウンさせた時に使える：(効果)
   // (「(前提条件)で、」の前置きに対応: 「自分のデッキの枚数がX枚以下で、〜」)
   m = t.match(
-    /^(?:(.+?)で、)?(自分の.+?)が相手の(センター|コラボ)?ホロメンをダウンさせた時に使える[:：](.+)$/,
+    /^(相手のターンで、)?(?:(.+?)で、)?(自分の.+?)が相手の(センター|コラボ)?ホロメンをダウンさせた時に使える[:：](.+)$/,
   );
   if (m) {
-    const extraCond = m[1] ? parseCond(m[1]) : undefined;
-    if (m[1] && !extraCond) return null;
-    const filter = parseSubjectFilter(m[2]);
-    const program = parseEffect(m[4]);
+    const extraCond = m[2] ? parseCond(m[2]) : undefined;
+    if (m[2] && !extraCond) return null;
+    const filter = parseSubjectFilter(m[3]);
+    const program = parseEffect(m[5]);
     if (filter === null || !program || program.ops.length === 0) return null;
     return {
       when: "downedOpp",
+      oppTurnOnly: !!m[1] || undefined,
       filter,
-      downedPos: m[3] === "コラボ" ? "collab" : m[3] ? "center" : undefined,
+      downedPos: m[4] === "コラボ" ? "collab" : m[4] ? "center" : undefined,
       ops: program.ops,
       extraCond: extraCond ?? undefined,
     };
@@ -280,7 +304,9 @@ export function parseOshiConditional(
 ): OshiConditional | null {
   if (!text) return null;
   text = normalizeText(text);
-  const t = text.replace(/\[[^\]]*\]/g, "").trim();
+  const t = text
+    .replace(/\[(?:ターンに\d+回|ゲームに\d+回|[^\]]*限定)\]/g, "")
+    .trim();
   const m = t.match(/^(.+?)(?:の時に|なら)使える[:：](.+)$/);
   if (!m) return null;
   // リアクティブ系 (受ける時/した時) は除外
@@ -294,9 +320,10 @@ export function parseOshiConditional(
 /** 条件付き使用・任意効果と区別して、本文先頭の必須追加コストを取り出す。 */
 export function parseOshiAdditionalCost(text: string): Op[] {
   const body = normalizeText(text)
-    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\[(?:ターンに\d+回|ゲームに\d+回|[^\]]*限定)\]/g, "")
     .trim();
-  const prefix = body.match(/^([^：]+)：/);
-  if (!prefix || /(使える|できる|選べる|振れる)$/.test(prefix[1])) return [];
+  const prefix = body.match(/^([^。：]+)：/);
+  if (!prefix || /(使える|できる|選べる|振れる|振る)$/.test(prefix[1]))
+    return [];
   return parseEffect(prefix[1])?.ops ?? [];
 }

@@ -83,15 +83,15 @@ export function OshiDetail({
     <div>
       <GameCardDetail
         card={oshi}
-        artworkKey={game.uidToArtwork?.[p.oshiUid]}
+        artworkKey={game.uidToArtwork[p.oshiUid]}
         compact={compact}
         onClose={onClose}
-        onPreview={() => onPreview(oshi.id, [], game.uidToArtwork?.[p.oshiUid])}
+        onPreview={() => onPreview(oshi.id, [], game.uidToArtwork[p.oshiUid])}
       >
         <OshiText
           card={oshi}
           holoPower={p.holoPower.length}
-          artworkKey={game.uidToArtwork?.[p.oshiUid]}
+          artworkKey={game.uidToArtwork[p.oshiUid]}
         />
       </GameCardDetail>
       {canAct && (

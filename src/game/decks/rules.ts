@@ -226,7 +226,9 @@ export function buildSampleDeck(
   let total = 0;
   const add = (id: string, n: number) => {
     if (total >= 50) return;
-    const use = Math.min(n, 50 - total);
+    const room = Math.max(0, mainDeckCopyLimit(id) - (main[id] ?? 0));
+    const use = Math.min(n, room, 50 - total);
+    if (use <= 0) return;
     main[id] = (main[id] ?? 0) + use;
     total += use;
   };

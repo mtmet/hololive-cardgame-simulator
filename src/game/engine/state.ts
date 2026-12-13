@@ -11,7 +11,7 @@ import type {
 } from "../types";
 
 export function cardOf(s: GameState, uid: string): Card {
-  const cardId = s.uidToCard[uid];
+  const cardId = Object.hasOwn(s.uidToCard, uid) ? s.uidToCard[uid] : undefined;
   if (cardId) return getCard(cardId);
   const history = /^last-known:(\d+):(\d+)$/.exec(uid);
   return getCard(
@@ -61,6 +61,10 @@ export function stageCount(p: PlayerState): number {
   return allStacks(p).length;
 }
 
+export function remainingStageSlots(p: PlayerState): number {
+  return Math.max(0, 6 - stageCount(p));
+}
+
 export function findStackById(
   s: GameState,
   stackId: number,
@@ -100,8 +104,12 @@ export function isSupportAbilitySource(
 export function resetHolomenCardUsage(s: GameState, uid: string): void {
   for (const key of Object.keys(s.usedTriggersThisTurn)) {
     // ネイティブギフトの履歴は「gift種別:カードUID[:能力番号]」。
+    // アーツのダウン時回数制限の履歴は「artDown:カードUID:アーツ名」。
     // プレイヤー・能力名の共通制限や、付いていたサポートの履歴は消さない。
-    if (key.startsWith("gift") && key.split(":")[1] === uid)
+    if (
+      (key.startsWith("gift") || key.startsWith("artDown:")) &&
+      key.split(":")[1] === uid
+    )
       delete s.usedTriggersThisTurn[key];
   }
 }

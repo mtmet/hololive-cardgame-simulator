@@ -17,6 +17,7 @@ import {
   passiveCondMatches,
   yellColorsOn,
   yellOnIs,
+  yellUnits,
   evalCond,
   cardHasName,
   stackNames,
@@ -28,6 +29,7 @@ import {
   oshiSkillUseCount,
   cardMatchesFilter,
   targetCandidates,
+  turnEffectActive,
 } from "./conditions";
 import {
   allStacks,
@@ -51,15 +53,19 @@ export function cheerOriginStackId(
   );
 }
 
-/** エール送付プロンプトで実際に選べる送り先を列挙する。 */
-export function cheerAssignCandidates(
+type CheerAssignment = Extract<Prompt, { type: "cheerAssign" }>;
+
+/** 1枚のエール自身の条件を満たす送り先。 */
+function eligibleCheerTargets(
   s: GameState,
   prompt: Extract<Prompt, { type: "cheerAssign" }>,
 ): { pos: StagePosition; stack: HolomenStack }[] {
   const targetP = s.players[prompt.targetPlayer ?? prompt.player];
-  const originId = prompt.filter?.excludeYellOrigin
-    ? cheerOriginStackId(s, prompt)
-    : undefined;
+  const originId =
+    prompt.filter?.excludeYellOrigin ||
+    (prompt.requireYellTransfer && !prompt.ctx?.yellTransferPerformed)
+      ? cheerOriginStackId(s, prompt)
+      : undefined;
   const boundIds =
     prompt.ctx?.boundStackIds && prompt.ctx.boundStackIds.length > 0
       ? prompt.ctx.boundStackIds
@@ -100,9 +106,141 @@ export function cheerAssignCandidates(
   });
 }
 
+/** 各エールから送り先の空き枠へ割り当て、指定の上限まで何枚送れるか調べる。 */
+function assignableCheerCount(
+  targets: number[][],
+  limit: number,
+  cap?: number,
+  sameTarget?: boolean,
+  sent: Record<number, number> = {},
+): number {
+  if (sameTarget) {
+    const counts = new Map<number, number>();
+    for (const ids of targets)
+      for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+    let maximum = 0;
+    for (const [id, count] of counts)
+      maximum = Math.max(
+        maximum,
+        Math.min(count, (cap ?? Infinity) - (sent[id] ?? 0)),
+      );
+    return Math.min(limit, maximum);
+  }
+  if (cap === undefined)
+    return Math.min(limit, targets.filter((ids) => ids.length > 0).length);
+  const slots = [...new Set(targets.flat())].flatMap((id) =>
+    Array<number>(Math.max(0, Math.min(limit, cap - (sent[id] ?? 0)))).fill(id),
+  );
+  const owners = new Array<number>(slots.length).fill(-1);
+  const assign = (yell: number, visited: Set<number>): boolean => {
+    for (const [slot, stackId] of slots.entries()) {
+      if (visited.has(slot) || !targets[yell].includes(stackId)) continue;
+      visited.add(slot);
+      if (owners[slot] === -1 || assign(owners[slot], visited)) {
+        owners[slot] = yell;
+        return true;
+      }
+    }
+    return false;
+  };
+  let matched = 0;
+  for (let i = 0; i < targets.length && matched < limit; i++)
+    if (assign(i, new Set())) matched++;
+  return matched;
+}
+
+/** 先頭の送り先を固定した場合も含め、一括選択を最後まで解決できるか。 */
+export function canAssignSelectedCheer(
+  s: GameState,
+  prompts: CheerAssignment[],
+  firstTarget?: number,
+): boolean {
+  const first = prompts[0];
+  if (!first) return true;
+  const targets = prompts.map((p, i) =>
+    eligibleCheerTargets(s, { ...p, requireYellTransfer: false })
+      .map(({ stack }) => stack.id)
+      .filter(
+        (id) =>
+          (i !== 0 || firstTarget === undefined || id === firstTarget) &&
+          !first.excludedTargetStackIds?.includes(id),
+      ),
+  );
+  if (targets.some((ids) => ids.length === 0)) return false;
+  const cap = first.distinctTargets ? 1 : first.perTargetMax;
+  const mustMove =
+    !first.ctx?.yellTransferPerformed &&
+    prompts.some((p) => p.requireYellTransfer);
+  const origins = mustMove ? prompts.map((p) => cheerOriginStackId(s, p)) : [];
+  const fits = (choices: number[][]) =>
+    assignableCheerCount(
+      choices,
+      choices.length,
+      cap,
+      first.sameTarget,
+      first.sentCounts,
+    ) === choices.length;
+  if (!mustMove) return fits(targets);
+  // 少なくとも1枚を元と異なる送り先に固定したうえで、残りにも空き枠があること。
+  return targets.some((ids, i) => {
+    const moved = ids.filter((id) => id !== origins[i]);
+    return (
+      moved.length > 0 &&
+      fits(targets.map((other, j) => (j === i ? moved : other)))
+    );
+  });
+}
+
+export function cheerAssignCandidates(s: GameState, prompt: CheerAssignment) {
+  const candidates = eligibleCheerTargets(s, prompt);
+  if (prompt !== s.prompts[0] || prompt.resume !== false) return candidates;
+  const batch = [prompt];
+  for (const next of s.prompts.slice(1)) {
+    if (next.type !== "cheerAssign" || next.player !== prompt.player) break;
+    batch.push(next);
+    if (next.resume !== false) break;
+  }
+  if (batch.length === 1) return candidates;
+  return candidates.filter(({ stack }) =>
+    canAssignSelectedCheer(s, batch, stack.id),
+  );
+}
+
+/** 付け替え元が違うと送り先も異なるため、選べるカードと総枚数を一緒に求める。 */
+export function movableStageYells(
+  s: GameState,
+  ctx: EffectContextData,
+  op: Extract<Op, { t: "moveYell" }>,
+  uids: string[],
+) {
+  const choices = uids
+    .map((uid) => ({
+      uid,
+      targets: eligibleCheerTargets(s, {
+        type: "cheerAssign",
+        player: ctx.player,
+        targetPlayer: op.side === "opp" ? other(ctx.player) : undefined,
+        yellUid: uid,
+        reason: "effect",
+        ctx,
+        filter: op.targetFilter,
+      }).map(({ stack }) => stack.id),
+    }))
+    .filter(({ targets }) => targets.length > 0);
+  return {
+    uids: choices.map(({ uid }) => uid),
+    max: assignableCheerCount(
+      choices.map(({ targets }) => targets),
+      op.max,
+      op.perTargetMax,
+      op.sameTarget,
+    ),
+  };
+}
+
 export function stageYellCount(s: GameState, pid: PlayerId): number {
   return allStacks(s.players[pid]).reduce(
-    (sum, { stack }) => sum + stack.yells.length,
+    (sum, { stack }) => sum + yellUnits(s, stack),
     0,
   );
 }
@@ -142,12 +280,26 @@ export function yellArchiveSubUids(
   return out;
 }
 
+/** エールデッキのアーカイブにも、発生源の色指定のない置換を適用する。 */
+export function millCheerReplacementUids(
+  s: GameState,
+  ctx: EffectContextData,
+  op: Extract<Op, { t: "millCheer" }>,
+): string[] {
+  if (ctx.originOshiSkill || isSupportAbilitySource(s, ctx)) return [];
+  const source = ctx.sourceStackId ? findStackById(s, ctx.sourceStackId) : null;
+  if (!source || source.player !== ctx.player) return [];
+  // 山札の内容を先読みして色指定のある置換を提示しない。
+  return yellArchiveSubUids(s, source.stack, () => false, op.subSkipUids);
+}
+
 /**
  * 起動型能力のコスト「このホロメンのエールn枚をアーカイブする」を支払えるか。
  * 付与サポートによる肩代わり (yellArchiveSub) も1枚1枚分として数える。
  */
 function archiveSelfYellPayable(
   s: GameState,
+  ctx: EffectContextData,
   stack: HolomenStack,
   op: Extract<Op, { t: "archiveSelfYell" }>,
 ): boolean {
@@ -159,7 +311,9 @@ function archiveSelfYellPayable(
     if (op.colors) return op.colors.some((c) => cols.includes(c));
     return !op.color || cols.includes(op.color);
   });
-  if (matching.length >= op.n) return true;
+  const units = yellUnits(s, stack, matching);
+  if (units >= op.n) return true;
+  if (ctx.originOshiSkill || isSupportAbilitySource(s, ctx)) return false;
   // 肩代わりできる付与サポートを数える (実行時と同じ色条件で判定する)
   let subs = 0;
   for (const uid of stack.supports) {
@@ -185,7 +339,7 @@ function archiveSelfYellPayable(
     }
     subs++;
   }
-  return matching.length + subs >= op.n;
+  return units + subs >= op.n;
 }
 
 /** 起動能力の明示的なコストだけを判定する。効果の対象不在はコスト不足ではない。 */
@@ -195,6 +349,7 @@ export function activatedCostPayable(
   stack: HolomenStack,
   ops: readonly Op[],
   sourceSupportUid?: string,
+  grantedSupportAbility?: boolean,
 ): boolean {
   const first = ops[0];
   if (first?.t !== "optionalCost") return true;
@@ -204,6 +359,7 @@ export function activatedCostPayable(
       player: pid,
       sourceStackId: stack.id,
       sourceSupportUid,
+      grantedSupportAbility: grantedSupportAbility || undefined,
       rest: [],
       label: "",
     },
@@ -290,8 +446,9 @@ export function canPayArtCost(
   stack: HolomenStack,
   cost: Color[],
   artDesc?: string,
+  artName?: string,
 ): boolean {
-  return artCostCheck(s, stack, cost, artDesc).ok;
+  return artCostCheck(s, stack, cost, artDesc, artName).ok;
 }
 
 /** 実際の軽減・色変換・エール扱いを反映した不足枚数。盤面を変更しない。 */
@@ -300,14 +457,19 @@ export function artCostCheck(
   stack: HolomenStack,
   cost: Color[],
   artDesc?: string,
+  artName?: string,
 ): { ok: boolean; reason?: string; missing?: Color[] } {
   // 「アーツは、エールを必要とせずに使える」ターン修正
-  if (s.turnModifiers.some((m) => m.stackId === stack.id && m.artsFree))
+  if (
+    s.turnModifiers.some(
+      (m) => m.stackId === stack.id && m.artsFree && turnEffectActive(s, m),
+    )
+  )
     return { ok: true };
   // エール1枚が払える色の集合。複数の色として扱われるエールでも、
   // 1枚で払えるコストは1つだけなので色ごとに分解せず枚数単位で持つ
-  const yellPools: Color[][] = stack.yells.map((u) =>
-    yellColorsOn(s, stack, u),
+  const yellPools: Color[][] = stack.yells.flatMap((u) =>
+    Array<Color[]>(yellUnits(s, stack, [u])).fill(yellColorsOn(s, stack, u)),
   );
   const costEntry = findStackById(s, stack.id);
   if (costEntry) {
@@ -344,6 +506,32 @@ export function artCostCheck(
       return true;
     });
   };
+  // 総合ルール 10.10.1.3: 数値変更以外の継続効果（色要求の無色化）を
+  // 10.10.1.4 の数値増減（色/無色コスト軽減・増加）より先に適用する。
+  for (const uid of stack.supports) {
+    const c = cardOf(s, uid);
+    if (c.cardType !== "support") continue;
+    const b = passiveOf(c);
+    // 「アーツに必要なエールの色すべてを無色にする」= 色指定を撤廃
+    if (b.allColorless) {
+      if (!b.allColorless.requiresCond || passiveCondMatches(s, stack, b.cond))
+        colored = [];
+    }
+  }
+  if (costEntry) {
+    const owner = s.players[costEntry.player];
+    for (const { pos: hPos, stack: holder } of allStacks(owner)) {
+      for (const aura of giftOf(topCard(s, holder)).colorlessAuras ?? [])
+        if (
+          giftPositionOk(hPos, aura.positions) &&
+          costEntry.pos === aura.targetPos &&
+          matchesPosition(costEntry.pos, aura.filter?.position) &&
+          stackMatchesFilter(s, stack, aura.filter)
+        )
+          colored = [];
+    }
+  }
+  // 総合ルール 10.10.1.4: 数値を変更する継続効果（色/無色コストの軽減・増加）
   if (costEntry) {
     const oshi = cardOf(s, s.players[costEntry.player].oshiUid) as OshiCard;
     if (
@@ -355,7 +543,7 @@ export function artCostCheck(
   // 「アーツに必要な無色-X」修正を適用
   let costless = 0;
   for (const m of s.turnModifiers)
-    if (m.stackId === stack.id) {
+    if (m.stackId === stack.id && turnEffectActive(s, m)) {
       costless += m.artCostless ?? 0;
       // 「アーツに必要な(色)-X」修正: 該当色の必要枚数を減らす
       if (m.artColorCostless)
@@ -379,32 +567,27 @@ export function artCostCheck(
       let ok = !b.asYell.requiresCond || passiveCondMatches(s, stack, b.cond);
       // 「自分の推しホロメンが〈X〉なら」条件
       if (ok && b.asYell.oshiNames) {
-        const entry = findStackById(s, stack.id);
         ok =
-          !!entry &&
+          !!costEntry &&
           b.asYell.oshiNames.includes(
-            cardOf(s, s.players[entry.player].oshiUid).name,
+            cardOf(s, s.players[costEntry.player].oshiUid).name,
           );
       }
       if (ok) yellPools.push([b.asYell.color]);
-    }
-    // 「アーツに必要なエールの色すべてを無色にする」= 色指定を撤廃
-    if (b.allColorless) {
-      if (!b.allColorless.requiresCond || passiveCondMatches(s, stack, b.cond))
-        colored = [];
     }
   }
   // ギフトの自身アーツコスト軽減 (「このホロメンのアーツに必要な{色/無色}-X」)
   {
     const gift = giftOf(topCard(s, stack));
     if (gift.selfArtCostMods && gift.selfArtCostMods.length > 0) {
-      const gEntry = findStackById(s, stack.id);
       for (const cm of gift.selfArtCostMods) {
+        if (cm.artName && artName !== undefined && cm.artName !== artName)
+          continue;
         if (
           cm.positions &&
-          (!gEntry ||
-            typeof gEntry.pos !== "string" ||
-            !cm.positions.includes(gEntry.pos as "center" | "collab"))
+          (!costEntry ||
+            typeof costEntry.pos !== "string" ||
+            !cm.positions.includes(costEntry.pos as "center" | "collab"))
         )
           continue;
         if (
@@ -412,7 +595,7 @@ export function artCostCheck(
           !evalCond(
             s,
             {
-              player: gEntry?.player ?? s.turnPlayer,
+              player: costEntry?.player ?? s.turnPlayer,
               sourceStackId: stack.id,
               rest: [],
               label: "",
@@ -433,41 +616,36 @@ export function artCostCheck(
     }
   }
   // 味方ギフトによるアーツコスト軽減オーラ (「自分の〈X〉が付いている(F)ホロメンの〈Y〉のアーツに必要な(色)-Z」)
-  {
-    const gEntry = findStackById(s, stack.id);
-    if (gEntry) {
-      const owner = s.players[gEntry.player];
-      for (const { pos: hPos, stack: holder } of allStacks(owner)) {
-        for (const aura of giftOf(topCard(s, holder)).colorlessAuras ?? [])
-          if (
-            giftPositionOk(hPos, aura.positions) &&
-            gEntry.pos === aura.targetPos &&
-            stackMatchesFilter(s, stack, aura.filter)
+  if (costEntry) {
+    const owner = s.players[costEntry.player];
+    for (const { pos: hPos, stack: holder } of allStacks(owner)) {
+      const auras = giftOf(topCard(s, holder)).artCostAuras;
+      if (!auras) continue;
+      for (const ca of auras) {
+        if (!giftPositionOk(hPos, ca.positions)) continue;
+        if (ca.targetPos && costEntry.pos !== ca.targetPos) continue;
+        if (
+          ca.filter &&
+          (!matchesPosition(costEntry.pos, ca.filter.position) ||
+            !stackMatchesFilter(s, stack, ca.filter))
+        )
+          continue;
+        if (
+          ca.cond &&
+          !evalCond(
+            s,
+            {
+              player: costEntry.player,
+              sourceStackId: holder.id,
+              rest: [],
+              label: "",
+            },
+            ca.cond,
           )
-            colored = [];
-        const auras = giftOf(topCard(s, holder)).artCostAuras;
-        if (!auras) continue;
-        for (const ca of auras) {
-          if (!giftPositionOk(hPos, ca.positions)) continue;
-          if (ca.targetPos && gEntry.pos !== ca.targetPos) continue;
-          if (ca.filter && !stackMatchesFilter(s, stack, ca.filter)) continue;
-          if (
-            ca.cond &&
-            !evalCond(
-              s,
-              {
-                player: gEntry.player,
-                sourceStackId: holder.id,
-                rest: [],
-                label: "",
-              },
-              ca.cond,
-            )
-          )
-            continue;
-          if (ca.color) removeColored(ca.color, ca.delta);
-          else costless += ca.delta;
-        }
+        )
+          continue;
+        if (ca.color) removeColored(ca.color, ca.delta);
+        else costless += ca.delta;
       }
     }
   }
@@ -560,6 +738,7 @@ export function archiveHandEligible(
 ): string[] {
   return s.players[pid].hand.filter((uid) => {
     const card = cardOf(s, uid);
+    if (op.filter && !cardMatchesFilter(s, pid, uid, op.filter)) return false;
     if (op.holomenOnly && card.cardType !== "holomen") return false;
     if (op.supportOnly && card.cardType !== "support") return false;
     if (op.limited && (card.cardType !== "support" || !card.limited))
@@ -702,7 +881,9 @@ function costOpPayable(
     case "millDeck":
       return p.deck.length >= op.n;
     case "millCheer":
-      return p.cheerDeck.length >= op.n;
+      return (
+        p.cheerDeck.length + millCheerReplacementUids(s, ctx, op).length >= op.n
+      );
     case "revealTop":
       return (
         p.deck.length >=
@@ -733,14 +914,23 @@ function costOpPayable(
     case "archiveStageYell": {
       const candidates = archiveStageYellCandidates(s, ctx.player, op);
       if (candidates.length >= op.n) return true;
-      // 総合ルール10.11.4: エールが足りなくても、肩代わりできる付与サポートが
-      // 発生源に付いていればコストを支払える
+      // 総合ルール10.11.4 / 10.13.2 / 5.19.1: エールが足りなくても、
+      // 発生源ホロメンの能力であれば肩代わりできる付与サポートで支払える
+      if (ctx.originOshiSkill || isSupportAbilitySource(s, ctx)) return false;
       const holder = ctx.sourceStackId
         ? findStackById(s, ctx.sourceStackId)
         : null;
       if (!holder) return false;
       const subs = yellArchiveSubUids(s, holder.stack, (color) =>
-        op.yellColor ? op.yellColor === color : true,
+        op.yellColor
+          ? op.yellColor === color
+          : allStacks(p).some(
+              ({ pos, stack }) =>
+                (!op.pos || (op.pos === "back" && typeof pos !== "string")) &&
+                (!op.stackFilter ||
+                  stackMatchesFilter(s, stack, op.stackFilter)) &&
+                stack.yells.some((u) => yellOnIs(s, stack, u, color)),
+            ),
       ).length;
       return candidates.length + subs >= op.n;
     }
@@ -748,8 +938,13 @@ function costOpPayable(
       return (
         allStacks(p).reduce((n, { stack }) => n + stack.yells.length, 0) >= op.n
       );
+    case "sendOppYell":
+      return (
+        s.players[other(ctx.player)].cheerDeck.length >= op.n &&
+        allStacks(s.players[other(ctx.player)]).length > 0
+      );
     case "archiveSelfYell":
-      return !!source && archiveSelfYellPayable(s, source.stack, op);
+      return !!source && archiveSelfYellPayable(s, ctx, source.stack, op);
     case "archiveSelfYellAny":
       return !!source && source.stack.yells.length >= (op.min ?? 1);
     case "archiveStacked":
@@ -825,6 +1020,9 @@ function costOpPayable(
           ({ stack }) => stack.damage > 0,
         ).length >= (op.count ?? 1)
       );
+    case "archiveSelfSupport":
+    case "selfSupportToDeckBottom":
+    case "selfSupportToHand":
     case "selfSupportToDeckTop":
       return (
         !!source &&
@@ -856,29 +1054,10 @@ function costOpPayable(
             !op.colors || op.colors.some((c) => yellOnIs(s, stack, uid, c)),
         )
         .map(({ uid }) => uid);
-      if (yells.length < op.min) return false;
-      const targets = yells[0]
-        ? cheerAssignCandidates(s, {
-            type: "cheerAssign",
-            player: ctx.player,
-            yellUid: yells[0],
-            reason: "effect",
-            filter: op.targetFilter,
-            targetPlayer: op.side === "opp" ? other(ctx.player) : undefined,
-            perTargetMax: op.perTargetMax,
-            sameTarget: op.sameTarget,
-            ctx,
-          })
-        : [];
-      const capacity =
-        targets.length === 0
-          ? 0
-          : op.sameTarget
-            ? (op.perTargetMax ?? Number.POSITIVE_INFINITY)
-            : op.perTargetMax === undefined
-              ? Number.POSITIVE_INFINITY
-              : targets.length * op.perTargetMax;
-      return capacity >= op.min;
+      return (
+        yells.length >= op.min &&
+        movableStageYells(s, ctx, op, yells).max >= op.min
+      );
     }
     default:
       return undefined;

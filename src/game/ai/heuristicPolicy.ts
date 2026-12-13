@@ -127,13 +127,26 @@ function targetScore(
 
 function promptCardSelectionScore(
   view: GameState,
+  seat: PlayerId,
   uids: readonly string[],
 ): number {
   const prompt = view.prompts[0];
   if (prompt?.type !== "effectPickCard") return selectedCardValue(view, uids);
   const lowValueDest = new Set(["archive", "deck", "deckBottom", "cheerDeck"]);
   const value = selectedCardValue(view, uids);
-  return lowValueDest.has(prompt.dest) ? -value : value;
+  const removesOppCard =
+    (prompt.from === "stageSupports" &&
+      prompt.supportOwner !== undefined &&
+      prompt.supportOwner !== seat) ||
+    (prompt.from === "stageYells" &&
+      prompt.yellOwner !== undefined &&
+      prompt.yellOwner !== seat);
+  const givesOppCard =
+    prompt.dest === "cheerAssign" &&
+    prompt.cheerTargetPlayer !== undefined &&
+    prompt.cheerTargetPlayer !== seat;
+  if (lowValueDest.has(prompt.dest)) return removesOppCard ? value : -value;
+  return givesOppCard ? -value : value;
 }
 
 function supportPriority(card: SupportCard): number {
@@ -143,7 +156,7 @@ function supportPriority(card: SupportCard): number {
   return helpful ? 600 : -7000;
 }
 
-function scoreHeuristicAction(
+export function scoreHeuristicAction(
   view: GameState,
   seat: PlayerId,
   action: GameAction,
@@ -175,17 +188,16 @@ function scoreHeuristicAction(
     case "resolvePlaceBackDone":
       return 0;
     case "resolveCheerAssign": {
-      const targetPlayer =
-        view.prompts[0]?.type === "cheerAssign"
-          ? (view.prompts[0].targetPlayer ?? seat)
-          : seat;
-      const target = stackAt(view, targetPlayer, action.pos);
       const prompt = view.prompts[0];
-      if (!target || prompt?.type !== "cheerAssign") return -10000;
+      if (prompt?.type !== "cheerAssign") return -10000;
+      const targetPlayer = prompt.targetPlayer ?? seat;
+      const target = stackAt(view, targetPlayer, action.pos);
+      if (!target) return -10000;
       const cardId = view.uidToCard[prompt.yellUid];
       const yell = cardId ? cardOf(view, prompt.yellUid) : null;
       const color = yell?.cardType === "yell" ? yell.color : "無";
-      return cheerNeed(view, target, color) + positionBonus(action.pos);
+      const score = cheerNeed(view, target, color) + positionBonus(action.pos);
+      return targetPlayer === seat ? score : -score;
     }
     case "resolveChooseCenter": {
       const target = player.back[action.backIndex];
@@ -194,7 +206,7 @@ function scoreHeuristicAction(
     case "resolveEffectTarget":
       return targetScore(view, seat, action.targetPlayer, action.pos);
     case "resolveEffectPickCard":
-      return promptCardSelectionScore(view, action.uids);
+      return promptCardSelectionScore(view, seat, action.uids);
     case "resolveEffectAttach": {
       const target = stackAt(view, seat, action.pos);
       return target
@@ -222,7 +234,7 @@ function scoreHeuristicAction(
       if (!target) return -10000;
       const card = topCard(view, target);
       const canAttack = availableArts(view, target).some((art) =>
-        canPayArtCost(view, target, art.cost, art.description),
+        canPayArtCost(view, target, art.cost, art.description, art.name),
       );
       const useful = !!card.collabEffect || canAttack;
       return useful ? 6000 + stackValue(view, target) : 500;

@@ -17,7 +17,9 @@ import {
   CardImageLoading,
   useImagePreloadGate,
 } from "./ui/cards/CardImagePreload";
-import { GameScreen } from "./ui/board/GameScreen";
+import { LiveGameScreen } from "./ui/board/LiveGameScreen";
+import { MatchReviewDialog } from "./ui/board/MatchReviewDialog";
+import { useCompletedReview } from "./ui/board/useCompletedReview";
 import {
   cardImageUrlsOfUids,
   matchImageUrls,
@@ -46,6 +48,7 @@ interface PendingEntry {
 }
 
 export default function OnlineApp({ room }: { room: string }) {
+  const { review, saveError, record, clear } = useCompletedReview();
   const [game, setGameRaw] = useState<GameState | null>(null);
   const [setup, setSetupRaw] = useState<MatchSetupState | null>(null);
   const [role, setRole] = useState<OnlineRole | null>(null);
@@ -110,7 +113,7 @@ export default function OnlineApp({ room }: { room: string }) {
           ]
         : matchImageUrls(knownDecks);
   }
-  const { ready: imagesReady, progress: imageProgress } = useImagePreloadGate(
+  const { ready: imagesReady, ...imageLoading } = useImagePreloadGate(
     gateUrlsRef.current,
   );
 
@@ -129,16 +132,20 @@ export default function OnlineApp({ room }: { room: string }) {
       onState: (state) => {
         setActionError(null);
         if (isMatchSetup(state)) {
+          gameRef.current = null;
           // WebSocketは順序を保証し、状態はサーバーだけが確定する。
           // reset後の募集状態も含め、受信した状態で種類ごと置き換える。
           setGameRaw(null);
           setSetupRaw(state);
         } else {
+          gameRef.current = state;
+          if (roleRef.current !== null) record(state, roleRef.current);
           setSetupRaw(null);
           setGameRaw(state);
         }
       },
       onReset: (resetState) => {
+        gameRef.current = null;
         setupPublishAttemptRef.current = null;
         myEntryRef.current = null;
         knownDecksRef.current.clear();
@@ -180,6 +187,7 @@ export default function OnlineApp({ room }: { room: string }) {
           }
           roleRef.current = claimedRole;
           setRole(claimedRole);
+          if (gameRef.current) record(gameRef.current, claimedRole);
           setClaimError(null);
         } else {
           setupPublishAttemptRef.current = null;
@@ -207,7 +215,7 @@ export default function OnlineApp({ room }: { room: string }) {
       sync.dispose();
       syncRef.current = null;
     };
-  }, [room]);
+  }, [room, record]);
 
   // 席を確保できたら自分のエントリを募集状態へ反映する。
   // 両席がそろった後の先攻抽選とゲーム作成はサーバーが確定する。
@@ -325,6 +333,7 @@ export default function OnlineApp({ room }: { room: string }) {
     myEntryRef.current = null;
     setSetupRaw(null);
     setGameRaw(null);
+    clear();
   };
 
   const bannerWithError = (
@@ -336,12 +345,22 @@ export default function OnlineApp({ room }: { room: string }) {
     />
   );
 
+  // 相手が先に部屋をリセットしても、手元では終了した対戦を読み終えられる。
+  if (!game && review)
+    return (
+      <MatchReviewDialog
+        review={review}
+        onClose={clear}
+        saveError={saveError}
+      />
+    );
+
   // 参加したら、画像が揃うまで進捗を出す。盤面は揃ってから表示する。
   if (gateUrlsRef.current && !imagesReady) {
     return (
       <>
         {bannerWithError}
-        <CardImageLoading progress={imageProgress} />
+        <CardImageLoading {...imageLoading} />
       </>
     );
   }
@@ -507,8 +526,11 @@ export default function OnlineApp({ room }: { room: string }) {
   return (
     <>
       {bannerWithError}
-      <GameScreen
+      <LiveGameScreen
+        key={game.matchId}
         game={game}
+        review={review}
+        reviewSaveError={saveError}
         sendAction={sendGameAction}
         actionError={actionError}
         seat={role === "spectator" ? 0 : role}
@@ -530,25 +552,31 @@ function OnlineBanner({
   seats: SeatsTaken;
   error?: string | null;
 }) {
-  const [copied, setCopied] = useState(false);
-  const copiedTimerRef = useRef<number | null>(null);
+  const [inviteStatus, setInviteStatus] = useState<
+    "idle" | "copied" | "manual"
+  >("idle");
+  const copiedTimerRef = useRef<number>();
+  const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room)}`;
 
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current !== null)
-        window.clearTimeout(copiedTimerRef.current);
-    },
-    [],
-  );
+  useEffect(() => () => window.clearTimeout(copiedTimerRef.current), []);
 
-  const copyInvite = () => {
-    const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(room)}`;
-    void navigator.clipboard.writeText(url).then(() => {
-      setCopied(true);
-      if (copiedTimerRef.current !== null)
-        window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
-    });
+  const copyInvite = async () => {
+    if (inviteStatus === "manual") {
+      setInviteStatus("idle");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      window.clearTimeout(copiedTimerRef.current);
+      setInviteStatus("copied");
+      copiedTimerRef.current = window.setTimeout(
+        () => setInviteStatus("idle"),
+        2000,
+      );
+    } catch {
+      window.clearTimeout(copiedTimerRef.current);
+      setInviteStatus("manual");
+    }
   };
 
   return (
@@ -570,8 +598,22 @@ function OnlineBanner({
                 : "接続終了")}
       </span>
       <button type="button" onClick={copyInvite}>
-        {copied ? "コピーしました" : "招待リンク"}
+        {inviteStatus === "copied"
+          ? "コピーしました"
+          : inviteStatus === "manual"
+            ? "リンクを閉じる"
+            : "招待リンク"}
       </button>
+      {inviteStatus === "manual" && (
+        <input
+          aria-label="コピー用の招待URL"
+          type="url"
+          value={inviteUrl}
+          readOnly
+          autoFocus
+          onFocus={(event) => event.currentTarget.select()}
+        />
+      )}
     </div>
   );
 }

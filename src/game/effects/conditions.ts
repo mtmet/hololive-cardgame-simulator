@@ -83,7 +83,10 @@ export function parseCond(text: string): Cond | null {
     return { c: "stageHas", filter: { hasYell: true }, n: num(extra[1]) };
   extra = text.match(/^自分のステージに\[([緑青黄白赤紫と]+)\]エールがある$/);
   if (extra)
-    return { c: "stageYellHasColors", colors: extra[1].split("と") as Color[] };
+    return {
+      c: "stageYellHasColors",
+      colors: extra[1].replaceAll("と", "").split("") as Color[],
+    };
   extra = text.match(/^自分のステージに(.+?)が(\d+)枚以上(?:ある)?$/);
   if (extra) {
     const f = parseCardFilter(extra[1]);
@@ -91,7 +94,7 @@ export function parseCond(text: string): Cond | null {
       return { c: "stageAttachedCount", filter: f, n: num(extra[2]) };
   }
   extra = text.match(/^このホロメンに(.+?)が付いている$/);
-  if (extra) {
+  if (extra && !/^#[^、を]+?を持つサポートカード$/.test(extra[1])) {
     const f = parseCardFilter(extra[1]);
     if (f && extra[1].startsWith("#"))
       return {
@@ -474,9 +477,9 @@ export function parseCond(text: string): Cond | null {
   m = text.match(/^このホロメンに((?:〈[^〉]+〉)+)が(\d+)枚以上付いている$/);
   if (m)
     return { c: "selfHasAttachedName", names: parseNames(m[1]), n: num(m[2]) };
-  m = text.match(/^このホロメンに(〈.+〉)が付いている$/);
+  m = text.match(/^このホロメンに(〈[^〉]+〉(?:か〈[^〉]+〉)*)が付いている$/);
   if (m) return { c: "selfHasAttachedName", names: parseNames(m[1]) };
-  m = text.match(/^このホロメンに(〈.+〉)が付いていない$/);
+  m = text.match(/^このホロメンに(〈[^〉]+〉(?:か〈[^〉]+〉)*)が付いていない$/);
   if (m)
     return {
       c: "not",
@@ -688,10 +691,10 @@ export function parseCond(text: string): Cond | null {
     const b = parseCond(m[2]);
     if (a && b) return { c: "and", inner: [a, b] };
   }
-  // 複合条件「Aていて、B」(て形接続: 「〈N〉が付いていて、〜」)
+  // 複合条件「Aていて、B」(て形接続: 「〈N〉が付いていて、〜」「Bloomしていて、〜」)
   m = text.match(/^(.+?てい)て、(.+)$/);
   if (m) {
-    const a = parseCond(m[1] + "る");
+    const a = parseCond(m[1] + "る") ?? parseCond(m[1] + "た");
     const b = parseCond(m[2]);
     if (a && b) return { c: "and", inner: [a, b] };
   }
@@ -856,6 +859,7 @@ export function parsePerClause(
       value,
       per: "attachedName",
       names: parseNames(m[1]),
+      max,
       perN: pn(m[2]),
     };
   m = text.match(
@@ -870,6 +874,7 @@ export function parsePerClause(
       bloomLevel: m[4] as "Debut" | "1st" | "2nd" | "Spot" | undefined,
       excludeSelf: !!m[1],
       distinctNames: !!m[2],
+      max,
     };
   m = text.match(/^相手のアーカイブのエール(\d+)枚につき$/);
   if (m)
@@ -881,14 +886,15 @@ export function parsePerClause(
       perN: pn(m[1]),
     };
   m = text.match(/^このホロメンに重なっているホロメン(\d+)枚につき$/);
-  if (m) return { t: "artPlusPer", value, per: "stacked", perN: pn(m[1]) };
+  if (m) return { t: "artPlusPer", value, per: "stacked", max, perN: pn(m[1]) };
   m = text.match(/^自分のステージのマスコット(\d+)枚につき$/);
   if (m && num(m[1]) === 1)
-    return { t: "artPlusPer", value, per: "stageMascot" };
+    return { t: "artPlusPer", value, per: "stageMascot", max };
   m = text.match(
     /^自分の(?:ステージの|ホロメン全員に付いている)ファン(\d+)枚につき$/,
   );
-  if (m && num(m[1]) === 1) return { t: "artPlusPer", value, per: "stageFan" };
+  if (m && num(m[1]) === 1)
+    return { t: "artPlusPer", value, per: "stageFan", max };
   m = text.match(/^自分のアーカイブのホロメン(\d+)枚につき$/);
   if (m)
     return {
@@ -903,9 +909,10 @@ export function parsePerClause(
     return { t: "artPlusPer", value, per: "archiveCard", max, perN: pn(m[1]) };
   m = text.match(/^(?:この能力で)?公開したホロメン(\d+)枚につき$/);
   if (m && num(m[1]) === 1)
-    return { t: "artPlusPer", value, per: "revealedHolomen" };
+    return { t: "artPlusPer", value, per: "revealedHolomen", max };
   m = text.match(/^アーカイブした(?:カード|エール)(\d+)枚につき$/);
-  if (m && num(m[1]) === 1) return { t: "artPlusPer", value, per: "milled" };
+  if (m && num(m[1]) === 1)
+    return { t: "artPlusPer", value, per: "milled", max };
   m = text.match(
     /^このターンに自分が使っていた(?:#([^、を]+?)を持つ)?イベント(\d+)枚につき$/,
   );

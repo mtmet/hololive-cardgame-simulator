@@ -19,7 +19,27 @@ export function setAnimationWaitsEnabled(enabled: boolean): void {
   animationWaitsEnabled = enabled;
 }
 
-/** サイコロ演出の完了待ちを積む (演出待ち無効時は何もせずfalse) */
+export function queueAnimationDelay(
+  s: GameState,
+  ctx: EffectContextData,
+  animationLogId: number,
+  resume: boolean,
+  duration: number,
+  kind?: FxWaitKind | "janken",
+): boolean {
+  if (!animationWaitsEnabled) return false;
+  pushPrompt(s, {
+    type: "animationDelay",
+    player: ctx.player,
+    duration,
+    kind,
+    animationLogId,
+    resume,
+    ctx,
+  });
+  return true;
+}
+
 export function queueDiceAnimationDelay(
   s: GameState,
   ctx: EffectContextData,
@@ -27,16 +47,13 @@ export function queueDiceAnimationDelay(
   resume: boolean,
   count = 1,
 ): boolean {
-  if (!animationWaitsEnabled) return false;
-  pushPrompt(s, {
-    type: "animationDelay",
-    player: ctx.player,
-    duration: diceTiming(count).duration,
+  return queueAnimationDelay(
+    s,
+    ctx,
     animationLogId,
     resume,
-    ctx,
-  });
-  return true;
+    diceTiming(count).duration,
+  );
 }
 
 /** 直前のログ (発動バナー等) に対する演出待ちを予約する */
@@ -56,16 +73,14 @@ export function consumeFxWait(s: GameState, ctx: EffectContextData): boolean {
   if (!pending) return false;
   s.pendingFxWait = undefined;
   if (pending.rev !== s.rev) return false;
-  pushPrompt(s, {
-    type: "animationDelay",
-    player: ctx.player,
-    duration: FX_RESOLUTION_DELAY_MS[pending.anim],
-    animationLogId: pending.logId,
-    kind: pending.anim,
-    resume: true,
+  return queueAnimationDelay(
+    s,
     ctx,
-  });
-  return true;
+    pending.logId,
+    true,
+    FX_RESOLUTION_DELAY_MS[pending.anim],
+    pending.anim,
+  );
 }
 
 /** サイコロ表示と後続効果の待機が共有する時間。個数が多くても待機は際限なく伸ばさない。 */
@@ -79,7 +94,12 @@ export function dieStartDelay(index: number): number {
 }
 
 export function diceTiming(count: number, reducedMotion = false) {
-  const revealAt = reducedMotion ? 0 : DICE_ROLL_MS + dieStartDelay(count - 1);
+  return resultTiming(reducedMotion, dieStartDelay(count - 1));
+}
+
+/** じゃんけんとサイコロで、公開までの演出・結果の表示時間を揃える。 */
+export function resultTiming(reducedMotion = false, stagger = 0) {
+  const revealAt = reducedMotion ? 0 : DICE_ROLL_MS + stagger;
   return {
     revealAt,
     duration: reducedMotion

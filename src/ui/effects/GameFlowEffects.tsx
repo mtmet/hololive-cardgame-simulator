@@ -8,6 +8,7 @@ import {
 import type { GamePhase, GameState, PlayerId } from "../../game/types";
 
 export type GameFlowSnapshot = {
+  matchId: string;
   phase: GamePhase;
   turn: number;
   turnPlayer: PlayerId;
@@ -49,6 +50,7 @@ const COMBAT_RESULT_DELAY_MS = 1500;
 
 export function gameFlowSnapshot(game: GameState): GameFlowSnapshot {
   return {
+    matchId: game.matchId,
     phase: game.phase,
     turn: game.turn,
     turnPlayer: game.turnPlayer,
@@ -69,8 +71,8 @@ export function detectGameFlowEffect(
       .filter((entry) => entry.id > previous.latestLogId)
       .some(
         (entry) =>
-          entry.combat?.kind === "special" ||
-          /アーツ「|アーツダメージ/.test(entry.text),
+          entry.combat !== undefined ||
+          /アーツ「|アーツダメージ|がダウンしました/.test(entry.text),
       );
     return {
       id: `game-result-${game.rev}-${winner ?? "draw"}`,
@@ -122,7 +124,17 @@ export function useGameFlowAnimations(
   const timersRef = useRef<number[]>([]);
 
   useLayoutEffect(() => {
-    const effect = detectGameFlowEffect(previousRef.current, game, seat);
+    const previous = previousRef.current;
+    if (
+      previous.matchId !== game.matchId ||
+      (previous.phase === "finished" && game.phase !== "finished")
+    ) {
+      for (const timer of timersRef.current) window.clearTimeout(timer);
+      timersRef.current = [];
+      setEffects([]);
+      setResultPending(false);
+    }
+    const effect = detectGameFlowEffect(previous, game, seat);
     previousRef.current = gameFlowSnapshot(game);
     if (
       !effect ||

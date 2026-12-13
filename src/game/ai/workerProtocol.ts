@@ -9,7 +9,7 @@ export type AiWorkerRequest =
       level: AiLevel;
       seed: number;
       /** 相手 (人間側) が使用するデッキリスト。 */
-      opponentDeck: DeckList | null;
+      opponentDeck: DeckList;
     }
   | {
       type: "plan";

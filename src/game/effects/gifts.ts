@@ -78,6 +78,168 @@ export function parseGift(text: string | undefined): GiftDef {
     full: true,
   };
   if (!text) return g;
+  switch (normalizeText(text)) {
+    case normalizeText(
+      "[センターポジション限定]このホロメンがアーツダメージを受ける時、受けるダメージが30～50なら、そのダメージを受けない。",
+    ):
+      return {
+        ...g,
+        noArtDamageAtLeast: {
+          n: 30,
+          max: 50,
+          cond: { c: "stageHas", pos: "center", filter: { sourceOnly: true } },
+        },
+      };
+    case normalizeText(
+      "[センターポジション限定]このホロメン以外の自分の〈兎田ぺこら〉全員が受けるアーツダメージ-20。",
+    ):
+      return {
+        ...g,
+        damageAuras: [
+          {
+            delta: -20,
+            artOnly: true,
+            filter: { names: ["兎田ぺこら"], excludeSource: true },
+            positions: ["center"],
+          },
+        ],
+      };
+    case normalizeText(
+      "自分のターンの間、自分のセンターホロメンのバトンタッチに必要な無色-2。",
+    ):
+      return { ...g, centerBatonDelta: -2 };
+    case normalizeText(
+      "自分のエールデッキの枚数が0枚なら、このホロメンのアーツダメージは軽減されない。",
+    ):
+      return { ...g, artNoReduceIf: { c: "cheerDeckCountAtMost", n: 0 } };
+    case normalizeText(
+      "[コラボポジション限定]相手のターンで、このホロメンがダウンした時、自分のセンターホロメンに#恐竜を持つツールが付いているなら、自分の減るライフ-1。",
+    ):
+      return {
+        ...g,
+        triggers: [
+          {
+            event: "downed",
+            positions: ["collab"],
+            oppTurnOnly: true,
+            ops: [
+              {
+                t: "if",
+                cond: {
+                  c: "stageHas",
+                  pos: "center",
+                  filter: {
+                    hasAttachedFilter: { kind: "ツール", tag: "恐竜" },
+                  },
+                },
+                then: [{ t: "lifeLossMinus", n: 1 }],
+              },
+            ],
+          },
+        ],
+      };
+    case normalizeText(
+      "[コラボポジション限定]自分のセンターホロメンに#恐竜を持つツールが付いているなら、相手のホロメンのアーツは、自分のセンターホロメンしか対象にできない。",
+    ):
+      return {
+        ...g,
+        protectNonCenter: {
+          positions: ["collab"],
+          centerFilter: { hasAttachedFilter: { kind: "ツール", tag: "恐竜" } },
+        },
+      };
+    case normalizeText(
+      "[バックポジション限定]自分のステージに〈アキ・ローゼンタール〉が3人以上いるなら、相手のパフォーマンスステップの間、自分のライフは相手の能力で減らない。",
+    ):
+      return { ...g, backLifeGuard: { name: "アキ・ローゼンタール", n: 3 } };
+    case normalizeText(
+      "このホロメンは、Buzzホロメンからアーツダメージを受けない。",
+    ):
+      return { ...g, immuneFromBuzz: true };
+    case normalizeText(
+      "自分のターンで、このホロメンがホロパワーからアーカイブに置かれた時、このホロメンを自分の手札に加える。",
+    ):
+      return { ...g, recoverFromPower: true };
+    case normalizeText(
+      "自分の推しホロメンが〈鷹嶺ルイ〉で、前の相手のターンに自分のホロメンがダウンしていたなら、自分のメインステップに、自分のDebutホロメンを、手札のこのホロメンを使ってBloomレベルを無視してBloomできる。",
+    ):
+      return {
+        ...g,
+        handBloomIgnoreLevel: { oshi: "鷹嶺ルイ", bloomLevel: "Debut" },
+      };
+    case normalizeText(
+      "相手のステージのホロメン全員が、相手の推しホロメンと異なる色を持つなら、このホロメンのアーツは、相手のバックの2ndホロメンも対象にできる。",
+    ):
+      return {
+        ...g,
+        selfArtTargetExtend: {
+          cond: { c: "oppStageAll", filter: { diffColorFromOwnerOshi: true } },
+          filter: { bloomLevel: "2nd" },
+        },
+      };
+    case normalizeText(
+      "[センターポジション限定]相手のターンで、自分のステージのエールの枚数が相手より少ないなら、このホロメンが受けるアーツダメージ-20。",
+    ):
+      return {
+        ...g,
+        damageAuras: [
+          {
+            delta: -20,
+            artOnly: true,
+            selfOnly: true,
+            positions: ["center"],
+            cond: { c: "stageYellVsOpp", mode: "less" },
+            oppTurnOnly: true,
+          },
+        ],
+      };
+    case normalizeText(
+      "[コラボポジション限定][ターンに1回]自分のターンで、自分の#ラミィのお酒を持つサポートがアーカイブに置かれた時、自分のデッキを1枚引く。",
+    ):
+      return {
+        ...g,
+        drawOnArchivedSupport: {
+          positions: ["collab"],
+          tag: "ラミィのお酒",
+          timesPerTurn: 1,
+        },
+      };
+    case normalizeText(
+      "[ターンに1回]自分の〈ジジ・ムリン〉に重なっているホロメン1枚をアーカイブできる:自分の〈ジジ・ムリン〉1人をアクティブにする。",
+    ):
+      return {
+        ...g,
+        activated: [
+          {
+            timesPerTurn: 1,
+            ops: [
+              {
+                t: "optionalCost",
+                label: "重なっているホロメン1枚をアーカイブ",
+                mandatory: true,
+                cost: [
+                  { t: "archiveStacked", n: 1, holderNames: ["ジジ・ムリン"] },
+                ],
+                then: [
+                  {
+                    t: "activate",
+                    target: "chooseOwn",
+                    filter: { names: ["ジジ・ムリン"] },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+    case normalizeText(
+      "自分のパフォーマンスステップの間、自分のセンターの〈虎金妃笑虎〉の黄エールすべては、2枚として扱う。",
+    ):
+      return {
+        ...g,
+        centerYellValue: { name: "虎金妃笑虎", color: "黄", value: 2 },
+      };
+  }
   text = normalizeText(text);
   const threshold = text.match(
     /^\[ターンに1回\]相手のターンで、このホロメンが1回に(\d+)以上のアーツダメージを受けた時、(.+)$/,
@@ -638,6 +800,7 @@ export function parseGift(text: string | undefined): GiftDef {
         supportNames: ["ルーナイト"],
         targetNames: ["姫森ルーナ"],
         oppTurnOnly: oppTurnOnly || undefined,
+        positions,
       };
       continue;
     }
@@ -792,21 +955,6 @@ export function parseGift(text: string | undefined): GiftDef {
       const body = sec.slice(m[0].length);
       const program = parseEffect(body);
       if (program && program.ops.length > 0) {
-        // Q515: ダウン時の任意アーカイブを条件に使うギフトは全枚数の支払いが必要。
-        // アーツ内で可能な枚数をアーカイブする任意処理 (Q529) とは区別する。
-        const archiveCost = body.match(
-          /^自分のデッキの上から(\d+)枚をアーカイブできる。アーカイブしたなら、/,
-        );
-        if (event === "downed" && archiveCost) {
-          program.ops = [
-            {
-              t: "optionalCost",
-              cost: [{ t: "millDeck", n: num(archiveCost[1]) }],
-              then: program.ops.slice(1),
-              label: `デッキの上から${archiveCost[1]}枚をアーカイブ`,
-            },
-          ];
-        }
         // 文中のポジション指定 (「センターポジションでアーツを使った時」=保持者側 /
         // 「相手のセンターホロメンをダウンさせた時」=ダウンした側) を落とさない
         const sentencePositions: TriggerDef["positions"] | undefined =
@@ -823,6 +971,9 @@ export function parseGift(text: string | undefined): GiftDef {
             : undefined;
         g.triggers.push({
           event,
+          artDamageOnly:
+            (event === "damaged" && m[0].includes("アーツダメージ")) ||
+            undefined,
           ops: program.ops,
           timesPerTurn,
           oppTurnOnly,
@@ -1016,7 +1167,10 @@ export function parseGift(text: string | undefined): GiftDef {
     {
       const m = sec.match(/^(自分の.+?)(?:ホロメン)?がアーツを使った時、(.+)$/);
       if (m) {
-        const subjectFilter = parseSubjectFilter(m[1] + "ホロメン");
+        const subjectText = m[1].endsWith("ホロメン")
+          ? m[1]
+          : m[1] + "ホロメン";
+        const subjectFilter = parseSubjectFilter(subjectText);
         const program = parseEffect(m[2]);
         if (subjectFilter !== null && program && program.ops.length > 0) {
           g.triggers.push({
@@ -1041,7 +1195,10 @@ export function parseGift(text: string | undefined): GiftDef {
         /^(自分の.+?)(?:ホロメン)?が(アーツ)?ダメージを受けた時、(.+)$/,
       );
       if (m) {
-        const subjectFilter = parseSubjectFilter(m[1] + "ホロメン");
+        const subjectText = m[1].endsWith("ホロメン")
+          ? m[1]
+          : m[1] + "ホロメン";
+        const subjectFilter = parseSubjectFilter(subjectText);
         const program = parseEffect(m[3]);
         if (subjectFilter !== null && program && program.ops.length > 0) {
           g.triggers.push({
@@ -1328,15 +1485,16 @@ export function parseGift(text: string | undefined): GiftDef {
     // 自身アーツコスト軽減 (任意で条件付き): 「(〜なら、)このホロメンのアーツ(「名」)?に必要な{色/無色}-X」
     m = sec.match(
       new RegExp(
-        `^(?:(.+?)(?:の間|間|なら)、)?このホロメンのアーツ(?:「[^」]+」)?に必要な(無色|${COLOR_RE})-(\\d+)。?$`,
+        `^(?:(.+?)(?:の間|間|なら)、)?このホロメンのアーツ(?:「([^」]+)」)?に必要な(無色|${COLOR_RE})-(\\d+)。?$`,
       ),
     );
     if (m) {
       const cond = m[1] ? parseCond(m[1]) : undefined;
       if (!m[1] || cond) {
         (g.selfArtCostMods ??= []).push({
-          color: m[2] === "無色" ? undefined : (m[2] as Color),
-          delta: num(m[4]),
+          artName: m[2] || undefined,
+          color: m[3] === "無色" ? undefined : (m[3] as Color),
+          delta: num(m[5]),
           cond: cond ?? undefined,
           positions,
         });

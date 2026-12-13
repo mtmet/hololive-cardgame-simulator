@@ -645,9 +645,7 @@ dialog.db-artwork-preview:not([open]) {
 .db-card-preview-dialog {
   position: relative;
   display: grid;
-  justify-items: center;
-  gap: 12px;
-  padding: 20px 20px 16px;
+  grid-template-rows: minmax(0, 1fr);
   border: 1px solid var(--border);
   border-radius: 20px;
   animation: db-card-preview-card-in 260ms cubic-bezier(0.16, 0.82, 0.2, 1) both;
@@ -917,8 +915,7 @@ dialog.db-artwork-preview:not([open]) {
 .card-preview-dialog-with-details {
   width: min(94vw, 920px);
   max-height: 92dvh;
-  overflow-y: auto;
-  justify-items: stretch;
+  overflow: hidden;
 }
 
 .card-preview-body {
@@ -970,37 +967,22 @@ dialog.db-artwork-preview:not([open]) {
   font-size: 13px;
 }
 
-.card-preview-dialog-with-details > .db-card-preview-meta {
+.card-preview-scroll > .db-card-preview-meta {
   margin-top: 2px;
 }
-.game-screen .card-preview-toolbar {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 3;
-  width: 36px;
-  height: 36px;
-}
-.game-screen .card-preview-toolbar .db-card-preview-close {
-  top: 0;
-  right: 0;
-}
-.game-screen .card-preview-dialog-with-details {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.game-screen .card-preview-scroll {
+.card-preview-scroll {
   min-height: 0;
   overflow-y: auto;
   display: grid;
   gap: 12px;
-  /* 内容の位置を保ち、スクロール領域の端でカードの影を切らない */
-  padding: 20px;
-  margin: -20px;
+  padding: 20px 20px 16px;
+  overscroll-behavior: contain;
 }
 .game-screen .actions + .action-unavailable {
   margin-top: 0;
+}
+.game-screen .actions:empty {
+  display: none;
 }
 
 @media (max-width: 720px) {
@@ -1246,6 +1228,49 @@ dialog.db-artwork-preview:not([open]) {
   font-size: 9px;
   font-weight: 750;
   letter-spacing: 0.04em;
+}
+
+/* PCの4段を同じ大きさにし、操作欄の出入りや再生への切り替えでカードを動かさない。 */
+@media (min-width: 1051px) and (max-height: 899px) {
+  .boards .board {
+    --card-md-height: clamp(76px, 25dvh - 116px, 109px);
+    --card-md-width: calc(var(--card-md-height) / 1.4);
+    --card-sm-height: clamp(60px, 16dvh - 63px, 73px);
+    --card-sm-width: calc(var(--card-sm-height) / 1.4);
+    padding-block: 6px;
+  }
+}
+
+/* PCのエールはカードの下に1行分を常設し、色が多く折り返す分も盤面に収める。 */
+@media (min-width: 1051px), (min-width: 761px) and (min-height: 601px) {
+  .stage-front,
+  .stage-back {
+    min-height: 0;
+  }
+  .stage {
+    --stack-yell-space: calc(var(--stack-yell-gap) + var(--yell-dot-size));
+    gap: 4px;
+  }
+  .stage .slot > :is(.slot-empty, .card) {
+    margin-bottom: var(--stack-yell-space);
+  }
+  .stage .stack-wrap {
+    display: grid;
+    justify-items: center;
+    grid-template:
+      "card" var(--card-md-height)
+      "yells" minmax(var(--stack-yell-space), max-content);
+  }
+  .stage :is(.stack-cards, .stack-badges) {
+    grid-area: card;
+  }
+  .stack-wrap > .yell-dots {
+    grid-area: yells;
+    position: relative;
+    inset: auto;
+    margin-top: var(--stack-yell-gap);
+    transform: none;
+  }
 }
 
 .slot-empty {
@@ -2416,7 +2441,7 @@ dialog.db-artwork-preview:not([open]) {
     padding: 12px;
   }
 
-  .db-card-preview-dialog {
+  .card-preview-scroll {
     gap: 9px;
     padding: 14px 14px 12px;
   }
@@ -2609,7 +2634,7 @@ dialog.db-artwork-preview:not([open]) {
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   }
 
-  .game-compact button,
+  .game-compact button:not(:where(.db-card-preview-close)),
   .game-log-dialog button {
     min-width: 30px;
     min-height: 32px;
@@ -2687,7 +2712,8 @@ dialog.db-artwork-preview:not([open]) {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     container-type: inline-size;
-    flex: 0 0 auto;
+    flex: 1 0 auto;
+    grid-template-rows: auto 1fr;
     min-width: 0;
     gap: 6px;
     padding: 6px;
@@ -2953,7 +2979,12 @@ dialog.db-artwork-preview:not([open]) {
   }
   .compact-card-text {
     order: 3;
+  }
+  .game-compact:not(.selecting-target)
+    .mobile-panel-content:has(.actions button)
+    .compact-card-text {
     border-top: 1px solid var(--border);
+    padding-top: 8px;
   }
   .game-compact .attached-support-details {
     order: 4;
@@ -2982,12 +3013,6 @@ dialog.db-artwork-preview:not([open]) {
     max-height: 88svh;
     overflow-y: auto;
     padding: 16px;
-  }
-  .game-compact .db-card-preview-close {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
-    z-index: 2;
   }
   .game-compact .toast {
     top: 80px;
@@ -3142,9 +3167,6 @@ dialog.db-artwork-preview:not([open]) {
   }
   .compact-card-text .card-title {
     display: none;
-  }
-  .compact-card-text {
-    padding-top: 8px;
   }
   .mobile-panel-content .card-text {
     line-height: 1.6;

@@ -415,12 +415,18 @@ export function parseStackTarget(
     const mn = text.match(/^自分の((?:〈[^〉]+〉)+)$/);
     if (mn) return { target: "allOwn", filter: { names: parseNames(mn[1]) } };
   }
+  // 自分の〈A〉か〈B〉 (複数名称ORの選択対象)
+  {
+    const mn = text.match(/^自分の((?:〈[^〉]+〉)(?:か〈[^〉]+〉)+)$/);
+    if (mn)
+      return { target: "chooseOwn", filter: { names: parseNames(mn[1]) } };
+  }
   // 自分の(修飾)〈N〉 (「自分の1stホロメンの〈N〉」等)
   {
-    const mn = text.match(/^自分の(.+?)((?:〈[^〉]+〉)+)$/);
+    const mn = text.match(/^自分の(.+?)((?:〈[^〉]+〉)(?:か〈[^〉]+〉)*)$/);
     if (mn) {
       const mods = parseTargetFilterMods(mn[1]);
-      if (mods !== null && mods !== undefined)
+      if (mods !== null && mods !== undefined && !mods.names)
         return {
           target: "chooseOwn",
           filter: { ...mods, names: parseNames(mn[2]) },

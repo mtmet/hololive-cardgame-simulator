@@ -6,7 +6,7 @@
 // 画面を出す前にまとめて取得しておき、キャッシュ済みの状態で描画する。
 // ============================================================
 import { cardBackUrl, cardImageUrl } from "../../data/loader";
-import type { DeckList } from "../../game/types";
+import type { DeckList, GameState } from "../../game/types";
 
 /** 同時に走らせる取得数。多すぎると初期表示側の通信を圧迫する。 */
 const PRELOAD_CONCURRENCY = 6;
@@ -24,11 +24,20 @@ export interface PreloadProgress {
 }
 
 function loadImage(url: string): Promise<void> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const image = new Image();
-    // 失敗しても表示側にフォールバックがあるため、常にresolveして次へ進む。
-    image.onload = () => resolve();
-    image.onerror = () => resolve();
+    const timer = setTimeout(() => {
+      image.onload = image.onerror = null;
+      reject(new Error(`カード画像の読み込みがタイムアウトしました (${url})`));
+    }, 12000);
+    image.onload = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    image.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error(`カード画像を読み込めませんでした (${url})`));
+    };
     image.src = url;
   });
 }
@@ -36,7 +45,10 @@ function loadImage(url: string): Promise<void> {
 function loadOnce(url: string): Promise<void> {
   const existing = loads.get(url);
   if (existing) return existing;
-  const started = loadImage(url);
+  const started = loadImage(url).catch((error) => {
+    loads.delete(url);
+    throw error;
+  });
   loads.set(url, started);
   return started;
 }
@@ -57,7 +69,7 @@ export function deckCardImageUrls(deck: DeckList): string[] {
   const urls = new Set<string>();
   const add = (cardId: string, artworkKey?: string) => {
     const url = cardImageUrl(cardId, artworkKey);
-    if (url) urls.add(url);
+    urls.add(url);
   };
   add(deck.oshiId, deck.artworks?.oshi);
   for (const [zone, artworkZone] of [
@@ -89,7 +101,6 @@ export function matchImageUrls(decks: readonly DeckList[]): string[] {
 /**
  * URLを並列数を絞って取得する。既に飛んでいる取得はその完了を待つので、
  * 先に始めた先読みの途中で待ち始めても取りこぼさない。
- * 表示を止めないよう、呼び出し側は待ち時間に上限を設けること。
  */
 export async function preloadImages(
   urls: readonly string[],
@@ -122,7 +133,7 @@ export function cardImageUrlsOf(cardIds: Iterable<string>): string[] {
   const urls: string[] = [];
   for (const cardId of new Set(cardIds)) {
     const url = cardImageUrl(cardId);
-    if (url) urls.push(url);
+    urls.push(url);
   }
   return urls;
 }
@@ -130,12 +141,28 @@ export function cardImageUrlsOf(cardIds: Iterable<string>): string[] {
 /** 公開済みUIDのカードIDと画像キーから画像URLを返す。 */
 export function cardImageUrlsOfUids(
   uidToCard: Record<string, string>,
-  uidToArtwork: Record<string, string> | undefined,
+  uidToArtwork: Record<string, string>,
 ): string[] {
   const urls = new Set<string>();
   for (const [uid, cardId] of Object.entries(uidToCard)) {
-    const url = cardImageUrl(cardId, uidToArtwork?.[uid]);
-    if (url) urls.add(url);
+    const url = cardImageUrl(cardId, uidToArtwork[uid]);
+    urls.add(url);
+  }
+  return [...urls];
+}
+
+/** 再生に使う両席の絵柄と裏面を集める。盤面差分で対応表が変わった手だけを調べる。 */
+export function replayImageUrls(positions: readonly GameState[]): string[] {
+  const urls = new Set(matchImageUrls([]));
+  for (const [index, state] of positions.entries()) {
+    const previous = positions[index - 1];
+    if (
+      previous?.uidToCard === state.uidToCard &&
+      previous.uidToArtwork === state.uidToArtwork
+    )
+      continue;
+    for (const url of cardImageUrlsOfUids(state.uidToCard, state.uidToArtwork))
+      urls.add(url);
   }
   return [...urls];
 }
@@ -143,7 +170,7 @@ export function cardImageUrlsOfUids(
 /** 進捗を見ずに取得だけ進める。既に要求済みのURLは重ねて要求しない。 */
 export function preloadImagesInBackground(urls: readonly string[]): void {
   const pending = urls.filter((url) => !loads.has(url));
-  if (pending.length > 0) void preloadImages(pending);
+  if (pending.length > 0) void preloadImages(pending).catch(console.error);
 }
 
 /**
@@ -152,27 +179,4 @@ export function preloadImagesInBackground(urls: readonly string[]): void {
  */
 export function preloadCardIdsInBackground(cardIds: Iterable<string>): void {
   preloadImagesInBackground(cardImageUrlsOf(cardIds));
-}
-
-/**
- * 先読みを待つが、上限時間を過ぎたら待たずに進む。
- * 通信が遅い環境で対戦開始が止まらないようにするための保険。
- */
-export function preloadWithDeadline(
-  urls: readonly string[],
-  timeoutMs: number,
-  onProgress?: (progress: PreloadProgress) => void,
-): { done: Promise<void>; cancel: () => void } {
-  const controller = new AbortController();
-  const done = new Promise<void>((resolve) => {
-    const timer = window.setTimeout(() => resolve(), timeoutMs);
-    void preloadImages(urls, {
-      signal: controller.signal,
-      onProgress,
-    }).then(() => {
-      window.clearTimeout(timer);
-      resolve();
-    });
-  });
-  return { done, cancel: () => controller.abort() };
 }

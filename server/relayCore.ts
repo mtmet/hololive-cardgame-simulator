@@ -15,6 +15,7 @@ import { applyGameAction, isGameAction } from "../src/game/actions";
 import { validateDeck } from "../src/game/decks/rules";
 import { createGame, setAnimationWaitsEnabled } from "../src/game/engine";
 import { roomStateViewFor } from "./onlineView";
+import { startReplay } from "../src/game/engine/replay";
 import {
   isMatchSetup,
   isValidResumeToken,
@@ -336,8 +337,7 @@ export function createRelay(
     if (room.state) send(client, stateMessageFor(client, room.state));
     else
       send(client, {
-        t: "reset",
-        seats: seatsOf(room),
+        t: "state",
         state: emptySetupState(room.rev),
       });
   };
@@ -410,7 +410,11 @@ export function createRelay(
       const previousClient = reservation.client;
       if (previousClient !== null && previousClient !== client) {
         // token所持者を正とし、reload直後など旧socketのclose待ちでも安全に
-        // 席を引き継ぐ。tokenは回転して旧socketからの再takeoverを防ぐ。
+        // 席を引き継ぐ。旧接続はこの時点で部屋から切り離し、close待機中の
+        // メッセージによる操作やresetを防ぐ。tokenも回転して再takeoverを防ぐ。
+        room.clients.delete(previousClient);
+        previousClient.room = null;
+        if (room.creator === previousClient) room.creator = client;
         previousClient.role = null;
         previousClient.resumeToken = null;
         previousClient.ws.close(
@@ -556,6 +560,7 @@ export function createRelay(
         const seatFreed = freeSeat(client);
         client.role = "spectator";
         client.resumeToken = null;
+        if (room.creator === client) room.creator = null;
         if (seatFreed) broadcast(room, { t: "seats", seats: seatsOf(room) });
       } else {
         const seat = requestedRole as PlayerId;
@@ -573,11 +578,12 @@ export function createRelay(
           ? { resumeToken: client.resumeToken }
           : {}),
       });
-      // 対戦途中で空席を引き継いだ接続へ、自席の非公開情報を含む表示を渡す。
+      // 対戦中・終局後にロールが切り替わった接続へ、新しいロール向けの表示を渡す
+      // (実席の非公開情報や、終局後に観戦へ参加した接続向けのreplayを含む)。
       if (
         ok &&
         room.state &&
-        typeof client.role === "number" &&
+        client.role !== null &&
         !isMatchSetup(room.state) &&
         client.role !== previousRole
       )
@@ -624,7 +630,9 @@ export function createRelay(
           firstPlayer,
         );
         game.rev = nextRev;
+        startReplay(game);
         room.state = game;
+        room.creator = null;
         log(`game started room=${room.name} first=${firstPlayer}`);
       } else {
         room.state = {
@@ -676,6 +684,7 @@ export function createRelay(
         member.resumeToken = null;
       }
       room.seats = [null, null];
+      room.creator = null;
       broadcast(room, {
         t: "reset",
         seats: seatsOf(room),
@@ -763,6 +772,7 @@ export function createRelay(
       client.alive = true;
     });
     ws.on("message", (data) => {
+      if (ws.readyState !== ws.OPEN) return;
       // 流量制限: 件数とraw byte量のどちらかを超えた接続は切断する。
       const now = Date.now();
       if (now - client.windowStartedAt >= RATE_WINDOW_MS) {
@@ -837,7 +847,13 @@ export function createRelay(
   return {
     attach(server, path = RELAY_PATH) {
       server.on("upgrade", (request: IncomingMessage, socket, head) => {
-        const url = new URL(request.url ?? "/", "http://localhost");
+        let url: URL;
+        try {
+          url = new URL(request.url ?? "/", "http://localhost");
+        } catch {
+          socket.destroy();
+          return;
+        }
         if (url.pathname !== path) return; // Vite HMR等、他のupgradeには触らない
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit("connection", ws, request);

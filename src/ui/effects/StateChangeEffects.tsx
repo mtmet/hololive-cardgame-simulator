@@ -1,10 +1,5 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { useAnimationClock } from "./animationClock";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import * as E from "../../game/engine";
 import type {
   GameState,
@@ -181,9 +176,9 @@ function signedLabel(name: string, delta: number): string {
 }
 
 export function useStateChangeAnimations(game: GameState) {
+  const clock = useAnimationClock();
   const [effects, setEffects] = useState<StateChangeEffect[]>([]);
   const previousSnapshotRef = useRef<StackStateSnapshot[] | null>(null);
-  const timersRef = useRef<number[]>([]);
   const transitionPlanRef = useRef<StateChangePlan | null>(null);
   if (transitionPlanRef.current?.rev !== game.rev) {
     const previous = previousSnapshotRef.current;
@@ -273,24 +268,13 @@ export function useStateChangeAnimations(game: GameState) {
     if (nextEffects.length === 0) return;
     setEffects((currentEffects) => [...currentEffects, ...nextEffects]);
     for (const effect of nextEffects) {
-      const timer = window.setTimeout(() => {
-        timersRef.current = timersRef.current.filter(
-          (currentTimer) => currentTimer !== timer,
-        );
+      clock.after(() => {
         setEffects((currentEffects) =>
           currentEffects.filter((item) => item.id !== effect.id),
         );
       }, STATE_EFFECT_DURATION + effect.delay);
-      timersRef.current.push(timer);
     }
-  }, [game]);
-
-  useEffect(
-    () => () => {
-      for (const timer of timersRef.current) window.clearTimeout(timer);
-    },
-    [],
-  );
+  }, [game, clock]);
 
   return { effects, hpChangeDelays };
 }

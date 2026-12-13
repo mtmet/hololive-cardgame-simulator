@@ -1,5 +1,5 @@
 // ゲーム状態とルールの処理：conditions。
-import { cardNames } from "../../data/loader";
+import { cardIndex, cardNames } from "../../data/loader";
 import type {
   SupportCard,
   HolomenCard,
@@ -62,6 +62,13 @@ export function oshiSkillAdjustments(
   skillName: string,
 ): { costDelta: number; usesBonus: number } {
   let costDelta = 0;
+  const adjusted =
+    s.turnPlayer === pid ? s.turnSkillCosts?.[skillName] : undefined;
+  if (adjusted !== undefined) {
+    const skill = (cardOf(s, s.players[pid].oshiUid) as OshiCard).spOshiSkill;
+    if (skill?.name === skillName && typeof skill.cost === "number")
+      costDelta = adjusted - skill.cost;
+  }
   let usesBonus = 0;
   for (const { pos, stack } of allStacks(s.players[pid])) {
     const g = giftOf(topCard(s, stack));
@@ -283,17 +290,30 @@ function passiveCondBonusValue(
 /** 付与サポート+ギフトを含めた最大HP */
 export function effectiveMaxHp(s: GameState, stack: HolomenStack): number {
   const top = topCard(s, stack);
+  const entry = findStackById(s, stack.id);
+  const names = stackNames(s, stack);
   let hp = top.hp;
   for (const uid of stack.supports) {
     const c = cardOf(s, uid);
     if (c.cardType !== "support") continue;
     const b = passiveOf(c);
-    hp += b.hpPlus;
-    if (passiveCondMatches(s, stack, b.cond)) hp += b.condHpPlus;
+    if (
+      !b.baseCondNames ||
+      names.some((name) => b.baseCondNames!.includes(name))
+    )
+      hp += b.hpPlus;
+    if (
+      passiveCondMatches(s, stack, b.cond) &&
+      (!b.condPositions ||
+        (entry &&
+          typeof entry.pos === "string" &&
+          b.condPositions.includes(entry.pos)))
+    )
+      hp += b.condHpPlus;
     hp += passiveCondBonusValue(s, stack, b, "hpPlus");
   }
   const g = giftOf(top);
-  if (g.hpPerYell) hp += g.hpPerYell * stack.yells.length;
+  if (g.hpPerYell) hp += g.hpPerYell * yellUnits(s, stack);
   if (g.hpPerStacked) hp += g.hpPerStacked * (stack.cards.length - 1);
   if (g.hpPerAttachedName) {
     const count = stack.supports.filter((u) =>
@@ -363,7 +383,7 @@ export function artBonusOf(s: GameState, stack: HolomenStack): number {
     }
   }
   for (const m of s.turnModifiers)
-    if (m.stackId === stack.id) bonus += m.artPlus;
+    if (m.stackId === stack.id && turnEffectActive(s, m)) bonus += m.artPlus;
   // ギフト (自身の条件付きアーツ+ と 味方からのオーラ)
   if (entry) {
     const owner = s.players[entry.player];
@@ -407,7 +427,12 @@ export function artBonusOf(s: GameState, stack: HolomenStack): number {
           )
         )
           continue;
-        if (aura.filter && !stackMatchesFilter(s, stack, aura.filter)) continue;
+        if (
+          aura.filter &&
+          (!matchesPosition(entry.pos, aura.filter.position) ||
+            !stackMatchesFilter(s, stack, aura.filter))
+        )
+          continue;
         bonus += aura.value;
       }
     }
@@ -477,6 +502,9 @@ export function damageTakenDeltaOf(
       for (const aura of hg.damageAuras) {
         if (opts?.noReduce && aura.delta < 0) continue;
         if (!giftPositionOk(hPos, aura.positions)) continue;
+        if (aura.oppTurnOnly && found.player === s.turnPlayer) continue;
+        if (aura.filter?.excludeSource && holder.id === entry.stack.id)
+          continue;
         if (aura.selfOnly && holder.id !== entry.stack.id) continue;
         if (aura.artOnly && !opts?.art) continue;
         if (aura.targetPos && found.pos !== aura.targetPos) continue;
@@ -494,7 +522,11 @@ export function damageTakenDeltaOf(
           )
         )
           continue;
-        if (aura.filter && !stackMatchesFilter(s, entry.stack, aura.filter))
+        if (
+          aura.filter &&
+          (!matchesPosition(entry.pos, aura.filter.position) ||
+            !stackMatchesFilter(s, entry.stack, aura.filter))
+        )
           continue;
         if (!matchesPosition(found.pos, aura.filter?.position)) continue;
         if (aura.fromSource) {
@@ -578,7 +610,7 @@ export function isSpecialImmune(
       (m) =>
         m.stackId === entry.stack.id &&
         m.specialImmune &&
-        (m.expiresTurn ?? s.turn) >= s.turn,
+        turnEffectActive(s, m),
     )
   )
     return true;
@@ -609,7 +641,11 @@ export function isSpecialImmune(
           const pk = typeof entry.pos === "string" ? entry.pos : "back";
           if (pk !== aura.targetPos) continue;
         }
-        if (aura.filter && !stackMatchesFilter(s, entry.stack, aura.filter))
+        if (
+          aura.filter &&
+          (!matchesPosition(entry.pos, aura.filter.position) ||
+            !stackMatchesFilter(s, entry.stack, aura.filter))
+        )
           continue;
         return true;
       }
@@ -649,7 +685,11 @@ export function isArtImmune(
         const pk = typeof entry.pos === "string" ? entry.pos : "back";
         if (pk !== aura.targetPos) continue;
       }
-      if (aura.filter && !stackMatchesFilter(s, entry.stack, aura.filter))
+      if (
+        aura.filter &&
+        (!matchesPosition(entry.pos, aura.filter.position) ||
+          !stackMatchesFilter(s, entry.stack, aura.filter))
+      )
         continue;
       return true;
     }
@@ -701,7 +741,8 @@ export function stageSupportUidsNamed(
 export function batonCostOf(s: GameState, stack: HolomenStack): number {
   let cost = topCard(s, stack).batonTouchCost;
   for (const m of s.turnModifiers)
-    if (m.stackId === stack.id) cost += m.batonDelta ?? 0;
+    if (m.stackId === stack.id && turnEffectActive(s, m))
+      cost += m.batonDelta ?? 0;
   // 付与サポートの「バトンタッチに必要な◇±X」
   for (const uid of stack.supports) {
     const c = cardOf(s, uid);
@@ -715,6 +756,10 @@ export function batonCostOf(s: GameState, stack: HolomenStack): number {
   }
   // 相手側の付与「相手のセンターホロメンのバトンタッチに必要な無色+X」
   const entry = findStackById(s, stack.id);
+  if (entry)
+    if (entry.pos === "center" && entry.player === s.turnPlayer)
+      for (const { stack: holder } of allStacks(s.players[entry.player]))
+        cost += giftOf(topCard(s, holder)).centerBatonDelta ?? 0;
   if (entry)
     for (const mod of giftOf(topCard(s, stack)).selfBatonMods ?? [])
       if (
@@ -804,7 +849,7 @@ export function stackColors(s: GameState, stack: HolomenStack): Color[] {
   if (!target && s.lastKnownHolomen?.[stack.id])
     return s.lastKnownHolomen[stack.id].colors;
   for (const m of s.turnModifiers)
-    if (m.stackId === stack.id && m.allColors)
+    if (m.stackId === stack.id && m.allColors && turnEffectActive(s, m))
       return ["白", "緑", "赤", "青", "紫", "黄"];
 
   if (target && typeof target.pos === "string") {
@@ -913,6 +958,26 @@ export function yellOnIs(
 }
 
 /** 持ち主側の推しホロメンと異なる色を持つか (無色は色として数えない) */
+/** 同じカードが複数あっても2枚扱いは重複しない。カード本体は複製しない。 */
+export function yellUnits(
+  s: GameState,
+  stack: HolomenStack,
+  uids: readonly string[] = stack.yells,
+): number {
+  const p = s.players[s.turnPlayer];
+  if (s.step !== "performance" || p.center?.id !== stack.id || !uids.length)
+    return uids.length;
+  const names = stackNames(s, stack);
+  for (const { stack: holder } of allStacks(p)) {
+    const mod = giftOf(topCard(s, holder)).centerYellValue;
+    if (mod && names.includes(mod.name))
+      return uids.reduce(
+        (n, u) => n + (yellOnIs(s, stack, u, mod.color) ? mod.value : 1),
+        0,
+      );
+  }
+  return uids.length;
+}
 export function hasDiffColorFromOwnerOshi(
   s: GameState,
   stack: HolomenStack,
@@ -964,7 +1029,7 @@ export function stackBloomLevels(
           (m) =>
             m.stackId === stack.id &&
             m.additionalBloomLevel &&
-            (m.expiresTurn ?? s.turn) >= s.turn,
+            turnEffectActive(s, m),
         )
         .map((m) => m.additionalBloomLevel!),
     ]),
@@ -979,9 +1044,33 @@ export function stackMatchesFilter(
   if (!filter) return true;
   if (
     filter.anyOf &&
-    !filter.anyOf.some((f) => stackMatchesFilter(s, stack, f))
+    !filter.anyOf.some(
+      (f) =>
+        (!f.position ||
+          matchesPosition(
+            findStackById(s, stack.id)?.pos ?? "center",
+            f.position,
+          )) &&
+        stackMatchesFilter(s, stack, f),
+    )
   )
     return false;
+  if (filter.minYells && yellUnits(s, stack) < filter.minYells) return false;
+  if (filter.sameNameAsOshi || filter.withoutAttachment) {
+    const owner = findStackById(s, stack.id)?.player ?? s.turnPlayer;
+    if (
+      filter.sameNameAsOshi &&
+      !stackNames(s, stack).includes(cardOf(s, s.players[owner].oshiUid).name)
+    )
+      return false;
+    if (
+      filter.withoutAttachment &&
+      stack.supports.some((uid) =>
+        cardMatchesFilter(s, owner, uid, filter.withoutAttachment!),
+      )
+    )
+      return false;
+  }
   if (filter.bloomedFromBuzz && !isBloomedFromBuzz(s, stack)) return false;
   if (filter.diffColorFromOwnerOshi && !hasDiffColorFromOwnerOshi(s, stack))
     return false;
@@ -1133,13 +1222,15 @@ export function cardMatchesFilter(
     if (c.cardType === "holomen" && !c.colors.includes(oshi.color))
       return false;
     if (c.cardType === "yell" && c.color !== oshi.color) return false;
+    if (c.cardType === "support" || c.cardType === "oshi") return false;
   }
   if (
     f.tag &&
     (c.cardType === "yell" || !("tags" in c) || !c.tags.includes(f.tag))
   )
     return false;
-  if (f.nameContains && !c.name.includes(f.nameContains)) return false;
+  if (f.nameContains && !cardNames(c).some((n) => n.includes(f.nameContains!)))
+    return false;
   if (f.limited && (c.cardType !== "support" || !c.limited)) return false;
   if (f.excludeLimited && c.cardType === "support" && c.limited) return false;
   if (f.names) {
@@ -1148,6 +1239,7 @@ export function cardMatchesFilter(
   }
   if (f.unlimitedOnly && (c.cardType !== "holomen" || !c.unlimitedCopies))
     return false;
+  if (f.hasExtra && (c.cardType !== "holomen" || !c.extraText)) return false;
   if (f.hasGift && (c.cardType !== "holomen" || !c.gift)) return false;
   if (f.hasCollabEffect && (c.cardType !== "holomen" || !c.collabEffect))
     return false;
@@ -1172,7 +1264,7 @@ export function cardMatchesFilter(
     const stageNames = new Set(
       allStacks(s.players[pid]).flatMap(({ stack }) => stackNames(s, stack)),
     );
-    if (stageNames.has(c.name)) return false;
+    if (cardNames(c).some((name) => stageNames.has(name))) return false;
   }
   return true;
 }
@@ -1193,6 +1285,24 @@ export function evalCond(
   // 解析できても評価が一度も走らない条件は、間違っていても誰も気付けない
   engineObserver?.cond?.(cond.c);
   switch (cond.c) {
+    case "oppStageAll":
+      return allStacks(s.players[other(ctx.player)]).every(({ stack }) =>
+        stackMatchesFilter(s, stack, cond.filter),
+      );
+    case "lifeLostAtLeast":
+      return (cardOf(s, p.oshiUid) as OshiCard).life - p.life.length >= cond.n;
+    case "sameNameBloomSet": {
+      const levels = new Map<string, Set<string>>();
+      for (const { stack } of allStacks(p))
+        for (const name of stackNames(s, stack)) {
+          const set = levels.get(name) ?? new Set<string>();
+          set.add(topCard(s, stack).bloomLevel);
+          levels.set(name, set);
+        }
+      return [...levels.values()].some((set) =>
+        ["Debut", "1st", "2nd"].every((x) => set.has(x)),
+      );
+    }
     case "oppHandAtLeast":
       return s.players[other(ctx.player)].hand.length >= cond.n;
     case "oppHoloPowerAtLeast":
@@ -1233,7 +1343,11 @@ export function evalCond(
     case "stageHasNamedCard":
       return stageNamedCardCount(s, ctx.player, cond.names) > 0;
     case "stageHas": {
-      const matches = allStacks(p).filter(
+      const pool =
+        cond.filter.sourceOnly && src && src.player === ctx.player
+          ? [src]
+          : allStacks(p);
+      const matches = pool.filter(
         ({ pos, stack }) =>
           (!cond.excludeSelf || stack.id !== ctx.sourceStackId) &&
           (!cond.filter.sourceOnly || stack.id === ctx.sourceStackId) &&
@@ -1242,6 +1356,7 @@ export function evalCond(
             (cond.pos === "back"
               ? typeof pos !== "string"
               : pos === cond.pos)) &&
+          matchesPosition(pos, cond.filter.position) &&
           stackMatchesFilter(s, stack, cond.filter),
       );
       const count = cond.distinctNames
@@ -1267,7 +1382,10 @@ export function evalCond(
           !("tags" in c && c.tags.includes(cond.filter!.tag))
         )
           return false;
-        if (cond.filter!.names && !cond.filter!.names.includes(c.name))
+        if (
+          cond.filter!.names &&
+          !cardNames(c).some((n) => cond.filter!.names!.includes(n))
+        )
           return false;
         return true;
       });
@@ -1294,7 +1412,8 @@ export function evalCond(
       );
     case "artDowned":
       // 「相手のセンターホロメンをダウンさせた時」はコラボをダウンさせても発揮しない
-      if (!ctx.lastArtDowned) return false;
+      if (!ctx.lastArtDowned || (ctx.lastArtDealt ?? 0) < (cond.minDamage ?? 0))
+        return false;
       return !cond.pos || ctx.lastArtDownedPos === cond.pos;
     case "artOverkillAtLeast":
       return (ctx.lastOverkill ?? 0) >= cond.n;
@@ -1367,6 +1486,7 @@ export function evalCond(
       return allStacks(s.players[other(ctx.player)]).some(
         ({ pos, stack }) =>
           (!cond.pos || pos === cond.pos) &&
+          matchesPosition(pos, cond.filter.position) &&
           stackMatchesFilter(s, stack, cond.filter),
       );
     case "usedSpSkill":
@@ -1380,13 +1500,8 @@ export function evalCond(
       return cond.name
         ? (p.usedOshiSkillNamesThisTurn ?? []).includes(cond.name)
         : p.usedOshiSkillThisTurn;
-    case "artNameIs": {
-      if (!src || ctx.artIndex === undefined) return false;
-      return (
-        (ctx.artName ?? availableArts(s, src.stack)[ctx.artIndex]?.name) ===
-        cond.name
-      );
-    }
+    case "artNameIs":
+      return !!src && ctx.artName === cond.name;
     case "revealedSameBloom": {
       const cards = (ctx.revealed ?? []).map((u) => cardOf(s, u));
       if (
@@ -1459,7 +1574,7 @@ export function evalCond(
     case "oppBackDamageSumAtLeast":
       return (
         s.players[other(ctx.player)].back.reduce(
-          (sum, b) => sum + b.damage,
+          (sum, b) => sum + Math.max(0, b.damage),
           0,
         ) >= cond.n
       );
@@ -1482,34 +1597,40 @@ export function evalCond(
     case "milledFromDeckThisTurnAtLeast":
       return s.deckArchivedThisTurn[ctx.player] >= cond.n;
     case "diceRolledByName": {
-      const dr = s.diceRollsThisTurn[ctx.player];
-      const total = cond.names.reduce((acc, nm) => acc + (dr[nm] ?? 0), 0);
+      let total = 0;
+      for (const [source, count] of Object.entries(
+        s.diceRollsThisTurn[ctx.player],
+      )) {
+        const card = cardIndex.get(source);
+        const names = card ? cardNames(card) : [source];
+        if (names.some((name) => cond.names.includes(name))) total += count;
+      }
       return total >= cond.n;
     }
     case "stageYellCountAtLeast": {
       let total = 0;
-      for (const { stack } of allStacks(p)) total += stack.yells.length;
+      for (const { stack } of allStacks(p)) total += yellUnits(s, stack);
       return total >= cond.n;
     }
     case "oppStageYellCountAtLeast": {
       let total = 0;
       for (const { stack } of allStacks(s.players[other(ctx.player)]))
-        total += stack.yells.length;
+        total += yellUnits(s, stack);
       return total >= cond.n;
     }
     case "bothStageYellSumAtLeast": {
       let total = 0;
       for (const pid of [0, 1] as PlayerId[])
         for (const { stack } of allStacks(s.players[pid]))
-          total += stack.yells.length;
+          total += yellUnits(s, stack);
       return total >= cond.n;
     }
     case "stageYellVsOpp": {
       let mine = 0;
       let opp = 0;
-      for (const { stack } of allStacks(p)) mine += stack.yells.length;
+      for (const { stack } of allStacks(p)) mine += yellUnits(s, stack);
       for (const { stack } of allStacks(s.players[other(ctx.player)]))
-        opp += stack.yells.length;
+        opp += yellUnits(s, stack);
       return cond.mode === "more"
         ? mine >= opp + (cond.margin ?? 1)
         : cond.mode === "less"
@@ -1518,9 +1639,11 @@ export function evalCond(
     }
     case "selfHasYellExcept": {
       if (!src) return false;
-      const n = src.stack.yells.filter(
-        (u) => !yellOnIs(s, src.stack, u, cond.color),
-      ).length;
+      const n = yellUnits(
+        s,
+        src.stack,
+        src.stack.yells.filter((u) => !yellOnIs(s, src.stack, u, cond.color)),
+      );
       return n >= cond.n;
     }
     case "oshiColorIs":
@@ -1580,13 +1703,15 @@ export function evalCond(
         src.stack.supports.some((u) => cardOf(s, u).cardType === "support")
       );
     case "centerHasYell":
-      return !!p.center && p.center.yells.length >= cond.n;
+      return !!p.center && yellUnits(s, p.center) >= cond.n;
     case "stageHasColorYell": {
       let cnt = 0;
       for (const { stack } of allStacks(p))
-        cnt += stack.yells.filter((u) =>
-          yellOnIs(s, stack, u, cond.color),
-        ).length;
+        cnt += yellUnits(
+          s,
+          stack,
+          stack.yells.filter((u) => yellOnIs(s, stack, u, cond.color)),
+        );
       return cnt >= (cond.n ?? 1);
     }
     case "stageYellColorsAtLeast": {
@@ -1616,19 +1741,31 @@ export function evalCond(
       return allStacks(p).length <= cond.n;
     case "selfHasYell": {
       if (!src) return false;
-      const n = src.stack.yells.filter((u) =>
-        yellOnIs(s, src.stack, u, cond.color),
-      ).length;
+      const n = yellUnits(
+        s,
+        src.stack,
+        src.stack.yells.filter((u) => yellOnIs(s, src.stack, u, cond.color)),
+      );
       return n >= cond.n;
     }
     case "selfYellCount": {
       if (!src) return false;
-      return src.stack.yells.length >= cond.n;
+      return (
+        yellUnits(
+          s,
+          src.stack,
+          src.stack.yells.filter(
+            (uid) =>
+              !cond.colors ||
+              cond.colors.some((color) => yellOnIs(s, src.stack, uid, color)),
+          ),
+        ) >= cond.n
+      );
     }
     case "boundYellCount": {
       const b = ctx.boundStackId ? findStackById(s, ctx.boundStackId) : null;
       if (!b) return false;
-      return b.stack.yells.length >= cond.n;
+      return yellUnits(s, b.stack) >= cond.n;
     }
     case "boundIs": {
       const b = ctx.boundStackId ? findStackById(s, ctx.boundStackId) : null;
@@ -1711,7 +1848,9 @@ export function evalCond(
     case "handAtLeast":
       return p.hand.length >= cond.n;
     case "secondPlayerFirstTurn":
-      return s.turnPlayer !== s.firstPlayer && s.turn === 2;
+      return (
+        s.turnPlayer !== s.firstPlayer && s.turnsStarted[s.turnPlayer] === 1
+      );
     case "revealedMatches": {
       const revealed = ctx.revealed ?? [];
       return (
@@ -1768,10 +1907,17 @@ export function evalCond(
     }
     case "artTargetIs": {
       if (ctx.artTargetStackId == null) return false;
-      const found = findStackById(s, ctx.artTargetStackId);
+      const found =
+        findStackById(s, ctx.artTargetStackId) ??
+        s.lastKnownHolomen?.[ctx.artTargetStackId] ??
+        null;
       if (!found) return false;
       if (cond.pos && found.pos !== cond.pos) return false;
-      if (cond.filter && !stackMatchesFilter(s, found.stack, cond.filter))
+      if (
+        cond.filter &&
+        (!matchesPosition(found.pos, cond.filter.position) ||
+          !stackMatchesFilter(s, found.stack, cond.filter))
+      )
         return false;
       if (
         cond.batonAtLeast !== undefined &&

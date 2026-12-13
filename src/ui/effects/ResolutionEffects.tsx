@@ -1,15 +1,13 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { logEntriesAfter } from "../../game/engine/logging";
+import { useAnimationClock } from "./animationClock";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { cardImageUrl } from "../../data/loader";
-import { diceTiming } from "../../game/engine/animation";
+import { diceTiming, resultTiming } from "../../game/engine/animation";
+import { readJankenReveal } from "../../game/engine/janken";
 import type {
   DiceResultSummary,
   GameState,
+  JankenHand,
   LogEntry,
   PlayerId,
 } from "../../game/types";
@@ -38,6 +36,14 @@ type SourceRects = {
 
 export type ResolutionLogEvent =
   | (SourceMetadata & {
+      kind: "janken";
+      logIds: number[];
+      player: PlayerId;
+      label: string;
+      first: JankenHand;
+      second: JankenHand;
+    })
+  | (SourceMetadata & {
       kind: "effect";
       logIds: number[];
       player: PlayerId;
@@ -62,6 +68,7 @@ export type ResolutionEffect = ResolutionLogEvent & {
   delay: number;
   startsAt: number;
   endsAt: number;
+  revealAfter: number;
   reducedMotion: boolean;
   phase: "queued" | "rolling" | "result";
 };
@@ -155,8 +162,19 @@ export function parseResolutionLogs(logs: LogEntry[]): ResolutionLogEvent[] {
   const events: ResolutionLogEvent[] = [];
 
   for (const entry of logs) {
-    if (entry.player === null || !entry.animation) continue;
+    if (entry.player === null) continue;
     const animation = entry.animation;
+    if (!animation) {
+      const reveal = readJankenReveal(entry.text);
+      if (reveal)
+        events.push({
+          kind: "janken",
+          player: entry.player,
+          logIds: [entry.id],
+          ...reveal,
+        });
+      continue;
+    }
     const source = {
       sourceStackId: animation.sourceStackId,
       sourceUid: animation.sourceUid,
@@ -194,9 +212,7 @@ export function parseResolutionLogs(logs: LogEntry[]): ResolutionLogEvent[] {
     ) {
       previous.logIds.push(entry.id);
       previous.results.push(...animation.results);
-      previous.rolledResults.push(
-        ...(animation.rolledResults ?? animation.results),
-      );
+      previous.rolledResults.push(...animation.rolledResults);
       continue;
     }
 
@@ -206,7 +222,7 @@ export function parseResolutionLogs(logs: LogEntry[]): ResolutionLogEvent[] {
       player: entry.player,
       label: animation.label,
       results: [...animation.results],
-      rolledResults: [...(animation.rolledResults ?? animation.results)],
+      rolledResults: [...animation.rolledResults],
       rollId: animation.rollId,
       summaries: animation.summaries ?? [],
       versus: !!animation.versus,
@@ -217,11 +233,11 @@ export function parseResolutionLogs(logs: LogEntry[]): ResolutionLogEvent[] {
   return events;
 }
 
-export function useResolutionAnimations(game: GameState) {
+export function useResolutionAnimations(game: GameState, replayMode: boolean) {
+  const clock = useAnimationClock();
   const [effects, setEffects] = useState<ResolutionEffect[]>([]);
   const previousLogIdRef = useRef(game.log.at(-1)?.id ?? 0);
   const previousRectsRef = useRef<SourceRects | null>(null);
-  const timersRef = useRef<number[]>([]);
   const queueEndsAtRef = useRef(0);
 
   useLayoutEffect(() => {
@@ -231,19 +247,20 @@ export function useResolutionAnimations(game: GameState) {
 
     const previousLogId = previousLogIdRef.current;
     const latestLogId = game.log.at(-1)?.id ?? previousLogId;
-    const newLogs = game.log.filter((entry) => entry.id > previousLogId);
+    const newLogs = logEntriesAfter(game.log, previousLogId);
     previousLogIdRef.current = latestLogId;
 
     if (newLogs.length === 0) return;
     const reducedMotion = window.matchMedia(
       "(prefers-reduced-motion: reduce)",
     ).matches;
-    const now = Date.now();
+    const now = clock.now();
 
-    let startsAt = Math.max(now, queueEndsAtRef.current);
+    // 再生では同じ手の演出だけを順番に流し、手動送りで前の手の待ち時間を持ち越さない。
+    let startsAt = replayMode ? now : Math.max(now, queueEndsAtRef.current);
     const nextEffects = parseResolutionLogs(newLogs).flatMap(
       (event): ResolutionEffect[] => {
-        if (reducedMotion && event.kind !== "dice") return [];
+        if (reducedMotion && event.kind === "effect") return [];
         const source = sourceRect(event, currentRects) ??
           sourceRect(event, previousRects) ?? {
             left: window.innerWidth / 2 - 36,
@@ -251,10 +268,13 @@ export function useResolutionAnimations(game: GameState) {
             width: 72,
             height: 100,
           };
-        const duration =
-          event.kind === "dice"
-            ? diceTiming(event.results.length, reducedMotion).duration
-            : EFFECT_DURATION + 120;
+        const timing =
+          event.kind === "effect"
+            ? null
+            : event.kind === "dice"
+              ? diceTiming(event.results.length, reducedMotion)
+              : resultTiming(reducedMotion);
+        const duration = timing?.duration ?? EFFECT_DURATION + 120;
 
         const effect: ResolutionEffect = {
           ...event,
@@ -264,15 +284,16 @@ export function useResolutionAnimations(game: GameState) {
             ? cardImageUrl(
                 event.sourceCardId,
                 event.sourceUid
-                  ? game.uidToArtwork?.[event.sourceUid]
+                  ? game.uidToArtwork[event.sourceUid]
                   : event.sourceOshi
-                    ? game.uidToArtwork?.[game.players[event.player].oshiUid]
+                    ? game.uidToArtwork[game.players[event.player].oshiUid]
                     : undefined,
               )
             : null,
           delay: startsAt - now,
           startsAt,
           endsAt: startsAt + duration,
+          revealAfter: timing?.revealAt ?? 0,
           reducedMotion,
           phase:
             startsAt > now ? "queued" : reducedMotion ? "result" : "rolling",
@@ -286,19 +307,14 @@ export function useResolutionAnimations(game: GameState) {
     queueEndsAtRef.current = startsAt;
     setEffects((current) => [...current, ...nextEffects]);
 
+    const replayModalTimers: (() => void)[] = [];
     for (const effect of nextEffects) {
       const schedule = (at: number, update: () => void) => {
-        const timer = window.setTimeout(
-          () => {
-            update();
-            timersRef.current = timersRef.current.filter((id) => id !== timer);
-          },
-          Math.max(0, at - Date.now()),
-        );
-        timersRef.current.push(timer);
+        const cancel = clock.after(update, at - clock.now());
+        if (replayMode && effect.kind !== "effect")
+          replayModalTimers.push(cancel);
       };
-      if (effect.kind === "dice") {
-        const timing = diceTiming(effect.results.length, reducedMotion);
+      if (effect.kind !== "effect") {
         const reveal = () =>
           setEffects((current) =>
             current.map((item) =>
@@ -315,8 +331,8 @@ export function useResolutionAnimations(game: GameState) {
               ),
             ),
           );
-        if (timing.revealAt > 0)
-          schedule(effect.startsAt + timing.revealAt, reveal);
+        if (effect.revealAfter > 0)
+          schedule(effect.startsAt + effect.revealAfter, reveal);
       }
       schedule(effect.endsAt, () => {
         setEffects((current) =>
@@ -324,17 +340,17 @@ export function useResolutionAnimations(game: GameState) {
         );
       });
     }
-  }, [game]);
+    if (replayModalTimers.length > 0) {
+      return () => {
+        for (const cancel of replayModalTimers) cancel();
+        setEffects((current) =>
+          current.filter((item) => item.kind === "effect"),
+        );
+      };
+    }
+  }, [game, clock, replayMode]);
 
-  useEffect(
-    () => () => {
-      for (const timer of timersRef.current) window.clearTimeout(timer);
-      timersRef.current = [];
-    },
-    [],
-  );
-
-  return effects;
+  return { effects, clock };
 }
 
 export function ResolutionAnimationLayer({
@@ -351,6 +367,7 @@ export function ResolutionAnimationLayer({
   return (
     <div className="resolution-fx-layer">
       {effects.map((effect) => {
+        if (effect.kind === "janken") return null;
         const sourceX = effect.source.left + effect.source.width / 2;
         const sourceY = effect.source.top + effect.source.height / 2;
         const style = {

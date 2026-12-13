@@ -62,7 +62,7 @@ export function parseArtCostMods(
 ): ArtCostMod[] {
   if (!description) return [];
   const t = normalizeText(description)
-    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\[(?:ターンに\d+回|ゲームに\d+回|[^\]]*限定)\]/g, "")
     .trim();
   const mods: ArtCostMod[] = [];
   for (const part of t.split("。")) {
@@ -96,7 +96,7 @@ export function matchArtGate(s: string): ArtGate | null {
 export function parseArtGates(description: string | undefined): ArtGate[] {
   if (!description) return [];
   const t = normalizeText(description)
-    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\[(?:ターンに\d+回|ゲームに\d+回|[^\]]*限定)\]/g, "")
     .trim();
   const gates: ArtGate[] = [];
   for (const part of t.split("。")) {

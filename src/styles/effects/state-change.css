@@ -109,7 +109,38 @@
   --state-particle-y: 50px;
   animation-delay: calc(var(--state-delay) + 110ms);
 }
+.is-heal .state-fx-particles i {
+  width: 12px;
+  height: 12px;
+  background: rgb(var(--state-color));
+  clip-path: polygon(
+    35% 0,
+    65% 0,
+    65% 35%,
+    100% 35%,
+    100% 65%,
+    65% 65%,
+    65% 100%,
+    35% 100%,
+    35% 65%,
+    0 65%,
+    0 35%,
+    35% 35%
+  );
+}
+:is(.is-buff, .is-debuff) .state-fx-particles i {
+  width: 13px;
+  height: 10px;
+  border-radius: 0;
+  background: rgb(var(--state-color));
+  clip-path: polygon(0 55%, 50% 0, 100% 55%, 100% 100%, 50% 45%, 0 100%);
+}
+.is-debuff .state-fx-particles i {
+  rotate: 180deg;
+}
 .state-fx-symbol {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3px #0a1944;
   position: absolute;
   left: 50%;
   top: 42%;

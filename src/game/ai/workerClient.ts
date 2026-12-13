@@ -24,7 +24,6 @@ interface PlanCallbacks {
 /**
  * Workerへ一手を依頼し、応答・実行時エラー・応答不能を1回だけ通知する。
  *
- * LocalApp側は failed を受けたらWorkerを破棄し、軽量Workerで1回だけ復旧する。
  * cancel後の遅延応答は無視される。
  */
 export function requestAiWorkerPlan(

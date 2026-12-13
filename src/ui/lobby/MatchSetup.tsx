@@ -9,6 +9,7 @@ import { pickRandomDeck } from "../../game/ai/setup";
 import {
   loadSavedDecks,
   SAVED_DECKS_STORAGE_KEY,
+  type SavedDeck,
 } from "../../game/decks/storage";
 import { sampleDecks, validateDeck } from "../../game/decks/rules";
 import type { MatchSetupState } from "../../game/online/protocol";
@@ -20,6 +21,23 @@ import {
 } from "../common/inputValidation";
 
 const DECK_RANDOM = "random";
+
+function readSavedDecksSafely(): {
+  decks: SavedDeck[];
+  error: string | null;
+} {
+  try {
+    return { decks: loadSavedDecks(), error: null };
+  } catch (error) {
+    return {
+      decks: [],
+      error:
+        error instanceof Error
+          ? error.message
+          : "保存デッキを読み込めませんでした。",
+    };
+  }
+}
 
 export function MatchSetup({
   setup,
@@ -34,8 +52,16 @@ export function MatchSetup({
   onSpectate: () => void;
 }) {
   const samples = useMemo(() => sampleDecks(), []);
-  const [savedDecks, setSavedDecks] = useState(() => loadSavedDecks());
-  const decks = [...samples, ...savedDecks.map((saved) => saved.deck)];
+  const initialSaved = useMemo(() => readSavedDecksSafely(), []);
+  const [savedDecks, setSavedDecks] = useState<SavedDeck[]>(initialSaved.decks);
+  const [storageError, setStorageError] = useState<string | null>(
+    initialSaved.error,
+  );
+  const choices = [
+    ...samples.map((deck, index) => ({ key: `sample-${index}`, deck })),
+    ...savedDecks.map(({ id, deck }) => ({ key: `saved-${id}`, deck })),
+  ];
+  const decks = choices.map((choice) => choice.deck);
 
   const entries = setup?.entries ?? [null, null];
   const expectedPlayer = entries[0] ? 2 : 1;
@@ -46,8 +72,11 @@ export function MatchSetup({
   // 別タブでのデッキ作成・編集に追従する
   useEffect(() => {
     const syncSavedDecks = (event: StorageEvent) => {
-      if (event.key === SAVED_DECKS_STORAGE_KEY)
-        setSavedDecks(loadSavedDecks());
+      if (event.key === null || event.key === SAVED_DECKS_STORAGE_KEY) {
+        const next = readSavedDecksSafely();
+        setSavedDecks(next.decks);
+        setStorageError(next.error);
+      }
     };
     window.addEventListener("storage", syncSavedDecks);
     return () => window.removeEventListener("storage", syncSavedDecks);
@@ -58,7 +87,15 @@ export function MatchSetup({
     if (!nameTouched) setName(`プレイヤー${expectedPlayer}`);
   }, [expectedPlayer, nameTouched]);
 
-  const deck = deckKey === DECK_RANDOM ? null : decks[Number(deckKey)];
+  const effectiveDeckKey =
+    deckKey === DECK_RANDOM || choices.some((choice) => choice.key === deckKey)
+      ? deckKey
+      : DECK_RANDOM;
+  const deck =
+    effectiveDeckKey === DECK_RANDOM
+      ? null
+      : (choices.find((choice) => choice.key === effectiveDeckKey)?.deck ??
+        null);
   const joinableDecks = decks.filter(
     (candidate) =>
       deckNameInputError(candidate.name) === null && validateDeck(candidate).ok,
@@ -66,14 +103,14 @@ export function MatchSetup({
   const nameError = playerNameInputError(name);
   const selectedDeckNameError = deck ? deckNameInputError(deck.name) : null;
   const deckOk =
-    deckKey === DECK_RANDOM
+    effectiveDeckKey === DECK_RANDOM
       ? joinableDecks.length > 0
       : !!deck && selectedDeckNameError === null && validateDeck(deck).ok;
   const bothFilled = !!entries[0] && !!entries[1];
 
   return (
     <main className="lobby-shell">
-      <section className="lobby lobby-join">
+      <section className="lobby lobby-join setup-online">
         <BackToHome />
         <header className="lobby-hero">
           <span className="eyebrow">ONLINE MATCH</span>
@@ -88,6 +125,11 @@ export function MatchSetup({
         {claimError && (
           <p className="lobby-storage-error" role="alert">
             {claimError}
+          </p>
+        )}
+        {storageError && (
+          <p className="lobby-storage-error" role="alert">
+            {storageError}
           </p>
         )}
 
@@ -111,7 +153,7 @@ export function MatchSetup({
               <label className="control-card">
                 <span>使用デッキ</span>
                 <select
-                  value={deckKey}
+                  value={effectiveDeckKey}
                   onChange={(e) => setDeckKey(e.target.value)}
                 >
                   <option
@@ -120,12 +162,12 @@ export function MatchSetup({
                   >
                     ランダム (下の一覧から抽選)
                   </option>
-                  {decks.map((d, i) => {
+                  {choices.map(({ key, deck: d }) => {
                     const invalid =
                       deckNameInputError(d.name) !== null ||
                       !validateDeck(d).ok;
                     return (
-                      <option key={i} value={String(i)} disabled={invalid}>
+                      <option key={key} value={key} disabled={invalid}>
                         {d.name} (推し：{getCard(d.oshiId).name})
                         {invalid ? " — 参加不可" : ""}
                       </option>
@@ -152,7 +194,7 @@ export function MatchSetup({
                 disabled={!deckOk || nameError !== null}
                 onClick={() => {
                   const selected =
-                    deckKey === DECK_RANDOM
+                    effectiveDeckKey === DECK_RANDOM
                       ? pickRandomDeck(joinableDecks)
                       : deck;
                   if (

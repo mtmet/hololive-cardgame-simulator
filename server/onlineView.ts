@@ -37,7 +37,9 @@ export function roomStateViewFor(
   state: RoomSyncState,
   viewer: OnlineRole | null,
 ): RoomSyncState {
-  return isMatchSetup(state)
-    ? setupViewFor(state, viewer)
-    : gameViewFor(state, viewer);
+  if (isMatchSetup(state)) return setupViewFor(state, viewer);
+  const view = gameViewFor(state, viewer);
+  if (state.phase === "finished" && state.replay && viewer !== null)
+    view.replay = structuredClone(state.replay);
+  return view;
 }

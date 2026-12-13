@@ -49,7 +49,7 @@ export function AppErrorView({
 }
 
 export class ErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; errorView?: ReactNode },
   ErrorBoundaryState
 > {
   state: ErrorBoundaryState = { failed: false, message: "" };
@@ -68,6 +68,7 @@ export class ErrorBoundary extends Component<
 
   render() {
     if (!this.state.failed) return this.props.children;
+    if (this.props.errorView) return this.props.errorView;
     return <AppErrorView message={this.state.message} />;
   }
 }

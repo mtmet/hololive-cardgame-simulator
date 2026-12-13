@@ -32,7 +32,7 @@ export interface ArtData {
 
 export interface CardImageData {
   /** card_images/ 配下の画像ファイル名。先頭が既定画像 */
-  images?: string[];
+  images: string[];
 }
 
 export interface HolomenCardData extends CardImageData {
@@ -143,8 +143,8 @@ export interface SupportCard extends CardBase {
   limited: boolean;
   description: string;
   extraText?: string;
-  /** エクストラによる追加名称。旧形式のカード定義では未指定。 */
-  extraNames?: string[];
+  /** エクストラによる追加名称。 */
+  extraNames: string[];
   tags: string[];
 }
 

@@ -188,9 +188,6 @@
   animation-delay: calc(var(--oshi-delay) + 270ms);
 }
 .oshi-skill-fx-banner {
-  position: fixed;
-  left: 50%;
-  top: clamp(90px, 32vh, 300px);
   display: grid;
   width: min(86vw, 520px);
   min-height: 68px;
@@ -200,7 +197,6 @@
   border-block: 1px solid rgba(var(--oshi-color-hot), 0.7);
   text-align: center;
   opacity: 0;
-  transform: translate(-50%, 10px) scaleX(0.72);
   animation: oshi-skill-fx-banner var(--oshi-duration)
     cubic-bezier(0.18, 0.78, 0.2, 1) calc(var(--oshi-delay) + 160ms) both;
 }
@@ -209,8 +205,8 @@
   content: "";
   position: absolute;
   top: 50%;
-  width: 26%;
-  height: 1px;
+  width: min(7%, 30px);
+  height: 3px;
   background: linear-gradient(
     90deg,
     transparent,
@@ -323,18 +319,18 @@
   0%,
   8% {
     opacity: 0;
-    transform: translate(-50%, 10px) scaleX(0.72);
-    clip-path: inset(0 48%);
+    transform: translateY(10px) scaleX(0.72);
+    clip-path: polygon(49% 0, 53% 0, 51% 100%, 47% 100%);
   }
   24%,
   70% {
     opacity: 1;
-    transform: translate(-50%, 0) scaleX(1);
-    clip-path: inset(0);
+    transform: none;
+    clip-path: var(--banner-shape);
   }
   100% {
     opacity: 0;
-    transform: translate(-50%, -7px) scaleX(1);
-    clip-path: inset(0 8%);
+    transform: translateY(-7px) scaleX(1);
+    clip-path: polygon(12% 0, 92% 0, 88% 100%, 8% 100%);
   }
 }

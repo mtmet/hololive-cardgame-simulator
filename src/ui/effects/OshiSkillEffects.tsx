@@ -1,10 +1,6 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { logEntriesAfter } from "../../game/engine/logging";
+import { useAnimationClock } from "./animationClock";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { cardImageUrl } from "../../data/loader";
 import type { GameState, LogEntry, PlayerId } from "../../game/types";
 
@@ -68,14 +64,14 @@ function captureOshiRect(player: PlayerId): StoredRect | null {
 }
 
 export function useOshiSkillAnimations(game: GameState) {
+  const clock = useAnimationClock();
   const [effects, setEffects] = useState<OshiSkillEffect[]>([]);
   const previousLogIdRef = useRef(game.log.at(-1)?.id ?? 0);
-  const timersRef = useRef<number[]>([]);
 
   useLayoutEffect(() => {
     const previousLogId = previousLogIdRef.current;
     const latestLogId = game.log.at(-1)?.id ?? previousLogId;
-    const newLogs = game.log.filter((entry) => entry.id > previousLogId);
+    const newLogs = logEntriesAfter(game.log, previousLogId);
     previousLogIdRef.current = latestLogId;
 
     if (
@@ -96,7 +92,7 @@ export function useOshiSkillAnimations(game: GameState) {
             ...skill,
             id: `oshi-skill-${skill.logId}-${skill.player}`,
             cardImage: cardId
-              ? cardImageUrl(cardId, game.uidToArtwork?.[oshiUid])
+              ? cardImageUrl(cardId, game.uidToArtwork[oshiUid])
               : null,
             source,
             delay: index * 140,
@@ -110,26 +106,16 @@ export function useOshiSkillAnimations(game: GameState) {
 
     for (const effect of nextEffects) {
       const duration = effect.sp ? SP_OSHI_SKILL_DURATION : OSHI_SKILL_DURATION;
-      const timer = window.setTimeout(
+      clock.after(
         () => {
           setEffects((current) =>
             current.filter((item) => item.id !== effect.id),
           );
-          timersRef.current = timersRef.current.filter((id) => id !== timer);
         },
         duration + effect.delay + 120,
       );
-      timersRef.current.push(timer);
     }
-  }, [game]);
-
-  useEffect(
-    () => () => {
-      for (const timer of timersRef.current) window.clearTimeout(timer);
-      timersRef.current = [];
-    },
-    [],
-  );
+  }, [game, clock]);
 
   return effects;
 }

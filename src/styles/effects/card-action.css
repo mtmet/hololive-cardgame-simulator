@@ -128,6 +128,36 @@
     0 0 48px rgba(var(--action-color), 0.2);
   animation: action-fx-ring 820ms ease-out var(--action-delay) both;
 }
+:is(.is-bloom, .is-cheer) .action-fx-ring::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  background: conic-gradient(
+    transparent 5%,
+    white 22%,
+    rgb(var(--action-color)) 28%,
+    transparent 40% 58%,
+    white 72%,
+    rgb(var(--action-color)) 78%,
+    transparent 90%
+  );
+  mask-image: radial-gradient(
+    closest-side,
+    transparent 90%,
+    black 95% 97%,
+    transparent 100%
+  );
+  animation: action-fx-orbit 820ms ease-out var(--action-delay) both;
+}
+@keyframes action-fx-orbit {
+  from {
+    transform: rotate(-135deg) scale(0.6);
+  }
+  to {
+    transform: rotate(75deg) scale(1.08);
+  }
+}
 .action-fx-trail {
   position: absolute;
   z-index: 0;
@@ -174,6 +204,21 @@
   background: rgb(var(--action-color));
   box-shadow: 0 0 9px rgba(var(--action-color), 0.92);
   animation: action-fx-particle 820ms ease-out var(--action-delay) both;
+}
+:is(.is-bloom, .is-cheer) .action-fx-particles i {
+  width: 15px;
+  height: 15px;
+  clip-path: polygon(
+    50% 0,
+    61% 38%,
+    100% 50%,
+    61% 62%,
+    50% 100%,
+    39% 62%,
+    0 50%,
+    39% 38%
+  );
+  background: radial-gradient(white, rgb(var(--action-color)) 65%);
 }
 .action-fx-particles i:nth-child(2) {
   --particle-x: 34px;

@@ -24,14 +24,14 @@ function parsePassiveCondition(text: string): PassiveCondition | null {
   // 「#Tを持つ1st以上のホロメン」のように前置修飾の後に来る場合もある
   let m = text.match(/(1st|2nd)以上の/);
   if (m) cond.minBloom = m[1] as "1st" | "2nd";
-  // 「2ndの〈X〉」は"以上"が付かない = そのレベルちょうどの指定
-  // (〈角巻わための〉ハンマー hBP07-102 / Thorn hBP07-104)
+  // 「2ndの〈X〉」「2nd〈X〉」は"以上"が付かない = そのレベルちょうどの指定
+  // (〈角巻わための〉ハンマー hBP07-102 / Thorn hBP07-104 / hBP09-108 / hEB01-034)
   if (!cond.minBloom) {
-    m = text.match(/(?:^|を持つ)(Debut|1st|2nd|Spot)の(?=〈|ホロメン)/);
+    m = text.match(/(?:^|を持つ)(Debut|1st|2nd|Spot)の?(?=〈|ホロメン)/);
     if (m) cond.bloomLevels = [m[1] as "Debut" | "1st" | "2nd" | "Spot"];
   }
   if (/^Buzzホロメン$/.test(text)) cond.buzz = true;
-  m = text.match(/^#([^、を]+?)を持つ/);
+  m = text.match(/#([^、を]+?)を持つ/);
   if (m) cond.tag = m[1];
   m = text.match(
     /^(Debut|1st|2nd|Spot)ホロメンか(Debut|1st|2nd|Spot)ホロメン$/,
@@ -171,7 +171,7 @@ function parseTriggerSection(
 }
 
 export function parsePassive(
-  card: Omit<SupportCard, "imageVariants">,
+  card: Omit<SupportCard, "imageVariants" | "extraNames">,
 ): PassiveBonus {
   const b: PassiveBonus = {
     hpPlus: 0,
@@ -183,6 +183,35 @@ export function parsePassive(
     condBonuses: [],
     full: true,
   };
+  if (card.id === "hBP10-100")
+    return {
+      ...b,
+      cond: { names: ["アキ・ローゼンタール"], bloomLevels: ["2nd"] },
+      condHpPlus: 300,
+      requiresCollabForArt: true,
+      extraLifeLoss: 2,
+    };
+  if (card.id === "hBP10-102")
+    return {
+      ...b,
+      artPlus: 10,
+      baseCondNames: ["鈴鳴つづり"],
+      cond: { names: ["鈴鳴つづり"], minBloom: "1st" },
+      triggers: [
+        {
+          event: "artUsed",
+          requiresCond: true,
+          ops: [
+            {
+              t: "special",
+              dmg: 20,
+              target: "chooseOppAny",
+              filter: { minYells: 3 },
+            },
+          ],
+        },
+      ],
+    };
   if (card.id === "hBP09-106" || card.id === "hBP09-107") {
     b.cond = {
       names: ["カエラ・コヴァルスキア"],
@@ -262,7 +291,7 @@ export function parsePassive(
       requiresCond: true,
       optional: true,
       ops: [
-        { t: "archiveSelfSupport" },
+        { t: "archiveSelfSupport", asCost: true },
         { t: "special", dmg: 30, target: "oppCenter" },
       ],
     });
@@ -382,6 +411,7 @@ export function parsePassive(
                 nMax: 1,
                 dest: "stage",
               },
+              { t: "shuffleDeck" },
               { t: "selfSupportToDeckBottom" },
             ],
           });
@@ -434,12 +464,16 @@ export function parsePassive(
       }
       // 常時ボーナス
       const hpRe = new RegExp(
-        `^この${kindWord}が付いている(?:ホロメン|〈[^〉]+〉)のHP\\+(\\d+)。?$`,
+        `^この${kindWord}が付いている(〈[^〉]+〉|ホロメン)のHP\\+(\\d+)。?$`,
       );
       let mm = sec.match(hpRe);
       if (mm) {
-        if (isCond) b.condHpPlus += num(mm[1]);
-        else b.hpPlus += num(mm[1]);
+        const names = parseNames(mm[1]);
+        if (isCond) b.condHpPlus += num(mm[2]);
+        else {
+          b.hpPlus += num(mm[2]);
+          if (names.length > 0) b.baseCondNames = names;
+        }
         continue;
       }
       const artRe = new RegExp(
@@ -697,6 +731,19 @@ export function parsePassive(
         continue;
       }
       // トリガー能力
+      if (
+        isCond &&
+        sec.startsWith(
+          "このホロメンがダウンした時、このホロメンに付いている〈プテラノドン〉1枚をデッキの下に戻す",
+        )
+      ) {
+        b.triggers.push({
+          event: "downed",
+          requiresCond: true,
+          ops: [{ t: "selfSupportToDeckBottom" }],
+        });
+        continue;
+      }
       const trig = parseTriggerSection(sec, kindWord, isCond);
       if (trig) {
         b.triggers.push(trig);

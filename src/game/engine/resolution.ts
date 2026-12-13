@@ -9,6 +9,7 @@ import type {
 import {
   parsePlayConditions,
   parseEffect,
+  parseSupportEffect,
   parseSupportUseLimit,
   parseOshiReactive,
   parseOshiConditional,
@@ -59,6 +60,7 @@ import {
   cardMatchesFilter,
   stageNamedCardCount,
   yellOnIs,
+  yellUnits,
   targetCandidates,
   isSpecialImmune,
   isDamageImmune,
@@ -84,6 +86,7 @@ import {
 import {
   cheerOriginStackId,
   cheerAssignCandidates,
+  movableStageYells,
   canPayOptionalCost,
   archiveStageYellCandidates,
   activatedCostPayable,
@@ -91,6 +94,7 @@ import {
   artCostCheck,
   stageYellCount,
   yellArchiveSubUids,
+  millCheerReplacementUids,
   archiveHandEligible,
   stackedCostCandidates,
   archiveHandHoloReplacement,
@@ -99,6 +103,7 @@ import {
 } from "./costs";
 import {
   cardLogLabel,
+  EFFECT_DECLINED_TEXT,
   log,
   logDraw,
   logPrivate,
@@ -117,14 +122,14 @@ import {
   other,
   posLabel,
   playerName,
-  stageCount,
+  remainingStageSlots,
   sourceHolomen,
   isSupportAbilitySource,
 } from "./state";
 import {
   collectTriggerAbilities,
   collectStepTriggerAbilities,
-  collectSelfEndStepStartAbilities,
+  collectTurnEndAbilities,
   usableOshiReactives,
   collectAllyPlayedOps,
   collectSupportAttachedOps,
@@ -193,18 +198,21 @@ function removeStack(
  * ダウン時の「重なりを手札に戻す」でホロメンが1枚も残らなかったスタックを
  * ステージから外す。空のスタックを置いたままにすると、トップカードを見る
  * 処理 (effectiveMaxHp / giftOf 等) が壊れる。
- * ステージを離れた時点で、残るエール・サポートをアーカイブする (4.4.7)。
- * 後続のダウン時能力も、移動後の実際の領域から付与カードを回収できる。
+ * ステージを離れた後、残るエール・サポートをアーカイブする (11.4.1)。
+ * 後続の待機能力は解決するが、場外へ移った付属を以前のカードとして回収しない。
  */
 export function dropIfEmptyStack(
   s: GameState,
   stackId: number,
   ctx: EffectContextData,
-  yellAbilities: TriggerAbility[],
 ): void {
   const live = findStackById(s, stackId);
   if (!live || live.stack.cards.length > 0) return;
   removeStack(s, s.players[live.player], live.pos);
+  if (allStacks(s.players[live.player]).length === 0) ctx.stageEmptied = true;
+  const yellAbilities = live.stack.yells.length
+    ? collectYellArchivedTriggerAbilities(s, live.player)
+    : [];
   const redirected: Op[] = [];
   const archivedSupports: string[] = [];
   for (const uid of live.stack.supports) {
@@ -218,7 +226,10 @@ export function dropIfEmptyStack(
       });
     else archivedSupports.push(uid);
   }
-  s.players[live.player].archive.push(...live.stack.yells, ...archivedSupports);
+  putInArchive(s, s.players[live.player], [
+    ...live.stack.yells,
+    ...archivedSupports,
+  ]);
   if (live.stack.yells.length > 0)
     s.stageYellArchivedThisTurn[live.player] = true;
   s.turnModifiers = s.turnModifiers.filter((m) => m.stackId !== stackId);
@@ -334,6 +345,17 @@ export function advance(s: GameState): void {
         break;
       }
       case "draw": {
+        // 7.2.7 / 7.3.1: 手札ステップ開始時のチェックタイミングをドロー前に行う。
+        // 先攻1ターン目のエンドステップで期限切れした+HP等により致死ダメージと
+        // なったホロメンは、リセットを飛ばす後攻1ターン目でもドロー前にダウンさせる。
+        if (ruleDownCandidates(s).length > 0) {
+          runOps(s, {
+            player: s.turnPlayer,
+            rest: [{ t: "checkRuleTiming" }],
+            label: "手札ステップのチェックタイミング",
+          });
+          if (s.phase !== "playing" || s.prompts.length > 0) return;
+        }
         const p = s.players[s.turnPlayer];
         if (p.deck.length === 0) {
           setWinner(
@@ -374,13 +396,15 @@ export function advance(s: GameState): void {
             "エールデッキが0枚のためエールステップをスキップします",
           );
         }
-        s.step = "main";
+        finishCheerStep(s);
         break;
       }
       case "main":
       case "performance":
         return;
       case "end": {
+        // 7.7.4–7.7.5: 終了時の解決を終え、期限が切れてからセンターを補充する。
+        expireTurnEffects(s);
         const p = s.players[s.turnPlayer];
         if (!p.center && p.back.length > 0) {
           if (!pickCenter(s, s.turnPlayer, "end")) return;
@@ -449,6 +473,22 @@ export function resolveChooseCenter(
   advance(s);
 }
 
+function finishCheerStep(s: GameState) {
+  const p = s.players[s.turnPlayer],
+    oshi = cardOf(s, p.oshiUid) as OshiCard;
+  const key = `stageOshi:cheer:${s.turnPlayer}`;
+  if (
+    oshi.stageOshiSkill?.name === "クールなアユンダ" &&
+    p.center &&
+    stackNames(s, p.center).includes("アユンダ・リス") &&
+    !s.usedTriggersThisTurn[key]
+  ) {
+    s.usedTriggersThisTurn[key] = 1;
+    log(s, s.turnPlayer, "クールなアユンダでもう1回エールステップを開始します");
+    return;
+  }
+  s.step = "main";
+}
 export function resolveCheerAssign(
   s: GameState,
   pid: PlayerId,
@@ -464,7 +504,8 @@ export function resolveCheerAssign(
   if (prompt.excludedTargetStackIds?.includes(st.id))
     throw new Error("この効果では別のホロメンを選んでください");
   if (
-    prompt.filter?.excludeYellOrigin &&
+    (prompt.filter?.excludeYellOrigin ||
+      (prompt.requireYellTransfer && !prompt.ctx?.yellTransferPerformed)) &&
     st.id === cheerOriginStackId(s, prompt)
   )
     throw new Error("エールの元の保持者以外に付け替えてください");
@@ -501,6 +542,11 @@ export function resolveCheerAssign(
     if (!ids.includes(st.id))
       throw new Error("この効果で選んだホロメンに送ってください");
   }
+  if (
+    prompt.resume === false &&
+    !cheerAssignCandidates(s, prompt).some(({ stack }) => stack.id === st.id)
+  )
+    throw new Error("残りのエールも送れるホロメンを選んでください");
   if (prompt.perTargetMax !== undefined) {
     const counts = { ...(prompt.sentCounts ?? {}) };
     if ((counts[st.id] ?? 0) >= prompt.perTargetMax)
@@ -527,12 +573,20 @@ export function resolveCheerAssign(
         st.id,
       ];
   }
-  s.prompts.shift();
-  st.yells.push(prompt.yellUid);
-  const yell = cardOf(s, prompt.yellUid) as YellCard;
-  // 付け替えで元と同じホロメンを選んだ場合は「何もしない」ため、盤面を戻すだけで
-  // 「エールが付いた時」は誘発しない (総合ルール5.17.4.1・1.3.2.1)。
+  // 付け先が決まった時点で元の保持者との関連を取り消す (5.17.4.2)。
+  // 同じ保持者を選ぶ場合は並びも変えない (5.17.4.1)。
   const unchanged = prompt.originStackId === st.id;
+  const origin =
+    prompt.originStackId === undefined
+      ? undefined
+      : findStackById(s, prompt.originStackId)?.stack;
+  const originIndex = origin?.yells.indexOf(prompt.yellUid) ?? -1;
+  if (prompt.originStackId !== undefined && originIndex < 0)
+    throw new Error("付け替えるエールが元のホロメンにありません");
+  s.prompts.shift();
+  if (origin && !unchanged) origin.yells.splice(originIndex, 1);
+  if (!unchanged) st.yells.push(prompt.yellUid);
+  const yell = cardOf(s, prompt.yellUid) as YellCard;
   log(
     s,
     pid,
@@ -541,7 +595,7 @@ export function resolveCheerAssign(
       : `${yell.name}を${posLabel(pos)}の${topCard(s, st).name}に送りました`,
   );
   // エールステップの送付が完了したらメインステップへ
-  if (prompt.reason === "cheerStep" && s.step === "cheer") s.step = "main";
+  if (prompt.reason === "cheerStep" && s.step === "cheer") finishCheerStep(s);
   // 「このホロメンにエールが付いた時」付与トリガー
   const yellTrig: Op = {
     t: "runTriggerAbilities",
@@ -562,6 +616,8 @@ export function resolveCheerAssign(
         requiredTargetStackId: st.id,
       });
     if (!unchanged) {
+      if (prompt.originStackId !== undefined)
+        prompt.ctx.yellTransferPerformed = true;
       prompt.ctx.attachedToStackId = st.id;
       (prompt.ctx.attachedToStackIds ??= []).push(st.id);
       prompt.ctx.rest.unshift(yellTrig);
@@ -642,6 +698,20 @@ function turnEffectDuration(
     : { expiresTurn: s.turn };
 }
 
+function expireTurnEffects(s: GameState) {
+  s.turnModifiers = s.turnModifiers.filter((m) =>
+    m.nextOpponentTurn
+      ? !(
+          s.turn > m.nextOpponentTurn.afterTurn &&
+          s.turnPlayer === m.nextOpponentTurn.player
+        )
+      : (m.expiresTurn ?? s.turn) > s.turn,
+  );
+  if (s.downRewards)
+    s.downRewards = s.downRewards.filter((r) => r.expiresTurn > s.turn);
+  s.diceMods = s.diceMods.filter((m) => m.expiresTurn > s.turn);
+}
+
 function nextTurn(s: GameState) {
   // [ターンに1回] はターンごとにリセット (リアクティブスキルは相手ターンでも使うため両者)
   for (const p of s.players) {
@@ -656,16 +726,6 @@ function nextTurn(s: GameState) {
     p.usedCenterArtThisTurn = false;
     p.usedCollabArtThisTurn = false;
   }
-  s.turnModifiers = s.turnModifiers.filter((m) =>
-    m.nextOpponentTurn
-      ? !(
-          s.turn > m.nextOpponentTurn.afterTurn &&
-          s.turnPlayer === m.nextOpponentTurn.player
-        )
-      : (m.expiresTurn ?? s.turn) > s.turn,
-  );
-  if (s.downRewards)
-    s.downRewards = s.downRewards.filter((r) => r.expiresTurn > s.turn);
   // 「直前の相手のターン」は、そのプレイヤーの追加ターンでも保持する。
   const previousOpponent = other(s.turnPlayer);
   s.downsPrevTurn[previousOpponent] = s.downsThisTurn[previousOpponent];
@@ -674,7 +734,6 @@ function nextTurn(s: GameState) {
     ...s.downedUidsThisTurn[previousOpponent],
   ];
   s.downedUidsThisTurn = [[], []];
-  s.diceMods = s.diceMods.filter((m) => m.expiresTurn > s.turn);
   s.usedTriggersThisTurn = {};
   s.usedSupportNamesThisTurn = [[], []];
   s.usedSupportTypesThisTurn = [[], []];
@@ -683,6 +742,8 @@ function nextTurn(s: GameState) {
   s.diceRollsThisTurn = [{}, {}];
   s.stageToDeckThisTurn = [false, false];
   s.stageYellArchivedThisTurn = [false, false];
+  s.turnSkillCosts = undefined;
+  s.swapOnCenterDown = undefined;
   s.artUsesThisTurn = [[], []];
   s.bloomedCardUidsThisTurn = [[], []];
   s.archiveBloomedThisTurn = [false, false];
@@ -748,7 +809,6 @@ function beginPerformance(s: GameState, finishAfterStart = false): void {
     turnAbilities.push({
       id: `stageOshi:selfPerfStepStart:${s.turnPlayer}:${s.turn}`,
       label: "推しステージスキル「魔性の再演」",
-      sourceStackId: turnP.center.id,
       ops: [
         {
           t: "effectBloom",
@@ -768,6 +828,29 @@ function beginPerformance(s: GameState, finishAfterStart = false): void {
     oppPlayer,
     "oppPerfStepStart",
   );
+  if (s.performanceDelays?.length) {
+    const due = s.performanceDelays.filter(
+      (d) => d.triggerPlayer === s.turnPlayer,
+    );
+    s.performanceDelays = s.performanceDelays.filter(
+      (d) => d.triggerPlayer !== s.turnPlayer,
+    );
+    due.forEach(({ centerId, owner, discard }, i) => {
+      const id = `scheduled:${owner}:${i}`;
+      if (centerId !== undefined)
+        oppAbilities.push({
+          id,
+          label: "チキン温め会場",
+          ops: [{ t: "restScheduledCenter", id: centerId }],
+        });
+      else if (discard)
+        turnAbilities.push({
+          id,
+          label: "貯金箱籠城ASMR",
+          ops: [{ t: "archiveHand", n: discard }],
+        });
+    });
+  }
   runOps(s, {
     player: s.turnPlayer,
     rest: [
@@ -792,8 +875,20 @@ function beginPerformance(s: GameState, finishAfterStart = false): void {
 
 function beginEndStep(s: GameState, ctx: EffectContextData) {
   s.step = "end";
-  const abilities = collectSelfEndStepStartAbilities(s, s.turnPlayer);
-  ctx.rest.unshift({ t: "continueTriggerAbilities", abilities });
+  // 7.7.1–7.7.3: 開始時の能力とルール処理を解決してから、終了時の能力を調べる。
+  ctx.rest.unshift(
+    { t: "checkRuleTiming" },
+    {
+      t: "runTriggerAbilities",
+      player: s.turnPlayer,
+      abilities: collectStepTriggerAbilities(
+        s,
+        s.turnPlayer,
+        "selfEndStepStart",
+      ),
+    },
+    { t: "beginTurnEnd" },
+  );
 }
 
 export function endTurn(s: GameState): void {
@@ -895,7 +990,12 @@ export function queueYellArchivedReactive(
   ctx: EffectContextData,
   archivedUids: string[],
 ): void {
-  if (archivedUids.length === 0 || isSupportAbilitySource(s, ctx)) return;
+  if (
+    archivedUids.length === 0 ||
+    ctx.originOshiSkill ||
+    isSupportAbilitySource(s, ctx)
+  )
+    return;
   const source = ctx.sourceStackId ? findStackById(s, ctx.sourceStackId) : null;
   const reactives = usableOshiReactives(
     s,
@@ -913,6 +1013,7 @@ export function queueYellArchivedReactive(
         {
           player: ctx.player,
           milled: [...archivedUids],
+          milledYellUnits: ctx.milledYellUnits,
           rest: [],
           label: usable.skill.name,
         },
@@ -947,7 +1048,16 @@ export function canBloom(
     return { ok: false, reason: "手札にないカードです" };
   const st = getStack(p, pos);
   if (!st) return { ok: false, reason: "そこにホロメンがいません" };
-  return canBloomOnto(s, handUid, st);
+  const card = cardOf(s, handUid);
+  const ignore =
+    card.cardType === "holomen" && giftOf(card).handBloomIgnoreLevel;
+  const ignoreLevel =
+    !!ignore &&
+    s.step === "main" &&
+    cardOf(s, p.oshiUid).name === ignore.oshi &&
+    s.downsPrevTurn[s.turnPlayer] > 0 &&
+    topCard(s, st).bloomLevel === ignore.bloomLevel;
+  return canBloomOnto(s, handUid, st, { ignoreLevel });
 }
 
 /** カードを指定スタックにBloomできるか (効果Bloom用に一部制限を無視できる) */
@@ -1029,22 +1139,6 @@ function collectAllyDownedOpponentAbilities(
   return abilities;
 }
 
-function emitSupportAttached(
-  s: GameState,
-  pid: PlayerId,
-  stack: HolomenStack,
-  supportUid: string,
-): void {
-  const ops = collectSupportAttachedOps(s, pid, stack, supportUid);
-  if (ops.length > 0)
-    runOps(s, {
-      player: pid,
-      sourceStackId: stack.id,
-      rest: ops,
-      label: "サポート付与時能力",
-    });
-}
-
 /** バトンタッチの実行可否と実効コスト */
 export function canBatonTouch(
   s: GameState,
@@ -1092,19 +1186,21 @@ export function archiveRedirectTargets(
 ): string[] | null {
   if (fromPos !== "center") return null;
   const ownerP = s.players[owner];
-  const holder = ownerP.collab;
-  if (!holder) return null;
-  const redirect = giftOf(topCard(s, holder)).archiveRedirect;
-  if (!redirect) return null;
-  if (redirect.oppTurnOnly && s.turnPlayer === owner) return null;
-  if (!cardHasName(s, uid, redirect.supportNames)) return null;
-  if (
-    !ownerP.back.some((st) =>
-      stackNames(s, st).some((n) => redirect.targetNames.includes(n)),
+  for (const { pos: hPos, stack: holder } of allStacks(ownerP)) {
+    const redirect = giftOf(topCard(s, holder)).archiveRedirect;
+    if (!redirect) continue;
+    if (!giftPositionOk(hPos, redirect.positions)) continue;
+    if (redirect.oppTurnOnly && s.turnPlayer === owner) continue;
+    if (!cardHasName(s, uid, redirect.supportNames)) continue;
+    if (
+      !ownerP.back.some((st) =>
+        stackNames(s, st).some((n) => redirect.targetNames.includes(n)),
+      )
     )
-  )
-    return null;
-  return redirect.targetNames;
+      continue;
+    return redirect.targetNames;
+  }
+  return null;
 }
 
 /** 付与型サポートをそのホロメンに付けられない理由 (付けられるなら null) */
@@ -1243,7 +1339,7 @@ function maximalBindCandidates<T extends { stack: HolomenStack }>(
   );
 }
 
-/** 保存時の候補も現在の束縛列に照合し、入力・CPU・画面で同じ対象を使う。 */
+/** 入力・CPU・画面でプロンプトの選択候補を共有する。 */
 export function effectTargetEntries(
   s: GameState,
   prompt: Extract<Prompt, { type: "effectTarget" }>,
@@ -1252,18 +1348,10 @@ export function effectTargetEntries(
     prompt.perspective === undefined
       ? prompt.ctx
       : { ...prompt.ctx, player: prompt.perspective };
-  const entries = targetCandidates(s, ctx, prompt.target, prompt.filter).filter(
+  return targetCandidates(s, ctx, prompt.target, prompt.filter).filter(
     ({ stack }) =>
       !prompt.eligibleStackIds || prompt.eligibleStackIds.includes(stack.id),
   );
-  return prompt.apply.t === "bind" && prompt.chosen.length === 0
-    ? maximalBindCandidates(
-        s,
-        ctx,
-        { count: prompt.count, append: true },
-        entries,
-      )
-    : entries;
 }
 
 function supportTargetExists(
@@ -1271,7 +1359,7 @@ function supportTargetExists(
   pid: PlayerId,
   target: import("../effects").StackTarget,
   filter?: import("../effects").TargetFilter,
-  damagedOnly = false,
+  healingChangesOnly = false,
 ): boolean {
   const own = s.players[pid];
   const opp = s.players[other(pid)];
@@ -1292,15 +1380,15 @@ function supportTargetExists(
     candidates = own.center ? [{ pos: "center", stack: own.center }] : [];
   else if (target === "ownCollab")
     candidates = own.collab ? [{ pos: "collab", stack: own.collab }] : [];
-  else if (
-    target === "chooseOpp" ||
-    target === "chooseOppAny" ||
-    target === "allOpp"
-  )
+  else if (target === "chooseOppAny" || target === "allOpp")
     candidates = allStacks(opp);
   else if (target === "chooseOppBack" || target === "allOppBack")
     candidates = opp.back.map((stack, back) => ({ pos: { back }, stack }));
-  else if (target === "chooseOppFront" || target === "allOppFront")
+  else if (
+    target === "chooseOpp" ||
+    target === "chooseOppFront" ||
+    target === "allOppFront"
+  )
     candidates = [
       opp.center ? { pos: "center" as const, stack: opp.center } : null,
       opp.collab ? { pos: "collab" as const, stack: opp.collab } : null,
@@ -1322,12 +1410,12 @@ function supportTargetExists(
     ({ pos, stack }) =>
       stackMatchesFilter(s, stack, filter) &&
       matchesPosition(pos, filter?.position) &&
-      (!damagedOnly || stack.damage > 0),
+      (!healingChangesOnly || stack.damage !== 0),
   );
 }
 
 /**
- * effectBloom の「使えるカード×Bloom先」の組合せを列挙する。
+ * 効果でBloomさせる対象を列挙する。デッキ内の候補は検索を始めてから調べる。
  * runOps の実行と、能力の使用可否判定 (10.7.2.3.7) で同じ判定を使う。
  */
 function effectBloomCandidates(
@@ -1347,17 +1435,14 @@ function effectBloomCandidates(
   const sourceStack = sourceStackId
     ? findStackById(s, sourceStackId)?.stack
     : undefined;
-  const pool = (
+  const pool =
     op.source === "hand"
       ? p.hand
       : op.source === "archive"
         ? p.archive
         : op.source === "deck"
           ? p.deck
-          : (sourceStack?.cards.slice(1) ?? [])
-  ).filter(
-    (u) => !op.cardFilter || cardMatchesFilter(s, pid, u, op.cardFilter),
-  );
+          : (sourceStack?.cards.slice(1) ?? []);
   return allStacks(p)
     .filter(
       ({ pos, stack }) =>
@@ -1369,7 +1454,15 @@ function effectBloomCandidates(
         (!op.targetBound || stack.id === boundStackId) &&
         (!op.filter?.excludeSource || stack.id !== sourceStackId) &&
         stackMatchesFilter(s, stack, op.filter) &&
-        pool.some((u) => canBloomOnto(s, u, stack, opts).ok),
+        // デッキを検索する前の公開操作から、山札にBloom候補があるかは分からない。
+        (op.source === "deck"
+          ? pool.length > 0
+          : pool.some(
+              (u) =>
+                (!op.cardFilter ||
+                  cardMatchesFilter(s, pid, u, op.cardFilter)) &&
+                canBloomOnto(s, u, stack, opts).ok,
+            )),
     )
     .map((e) => ({ player: pid, ...e }));
 }
@@ -1386,6 +1479,7 @@ function revealCountBonus(s: GameState, ctx: EffectContextData): number {
   const fromOshi = ctx.originOshiSkill?.sp === false;
   const src = ctx.sourceStackId ? findStackById(s, ctx.sourceStackId) : null;
   const fromYellowKoyori =
+    !isSupportAbilitySource(s, ctx) &&
     !!src &&
     stackNames(s, src.stack).includes("博衣こより") &&
     stackColors(s, src.stack).includes("黄");
@@ -1500,7 +1594,8 @@ function supportBoundTargetCanChangeState(
         changes = true;
     } else if (op.t === "heal" && op.target === "bound") {
       checkedTargetEffect = true;
-      if (op.value !== 0 && stack.damage > 0) changes = true;
+      // HP指定で保持ダメージが負数でも、回復は0へ戻す (5.23.1.1)。
+      if (op.value !== 0 && stack.damage !== 0) changes = true;
     } else return true;
   }
   return !checkedTargetEffect || changes;
@@ -1572,18 +1667,19 @@ function yellMoveCanChangeState(
   });
 }
 
-/** 付け替え以外に効果・コストを持たないサポートは、実際の移動を省略できない。 */
-export function isYellTransferOnlySupport(
+/** 必須の付け替えは、後続効果の成否によらず実移動を省略できない (Q736・Q737)。 */
+function supportYellTransferRequired(
   s: GameState,
   ctx: EffectContextData,
+  op: Extract<Op, { t: "moveYell" }>,
 ): boolean {
-  if (!ctx.sourceCardUid) return false;
-  const card = cardOf(s, ctx.sourceCardUid);
-  if (card.cardType !== "support") return false;
-  const { conditions, rest } = parsePlayConditions(card.description);
-  if (conditions.length > 0) return false;
-  const program = parseEffect(rest);
-  return program?.ops.length === 1 && program.ops[0].t === "moveYell";
+  return (
+    !op.optional &&
+    op.min > 0 &&
+    !!ctx.sourceCardUid &&
+    cardOf(s, ctx.sourceCardUid).cardType === "support" &&
+    yellMoveCanChangeState(s, ctx, op)
+  );
 }
 
 /** 交代する双方の移動制限と、バック側の状態・カード条件を検査する。 */
@@ -1649,8 +1745,31 @@ function supportOpsCanChangeState(
       (op.t === "moveYell" && op.targetFilter?.boundOnly)
     )
       continue;
-    if (op.t === "draw") {
-      if (p.deck.length > 0 && op.n > 0) return true;
+    if (op.t === "oppArchiveToBottom") {
+      if (
+        s.players[other(pid)].archive.some(
+          (uid) => cardOf(s, uid).cardType !== "yell",
+        )
+      )
+        return true;
+      continue;
+    }
+    if (op.t === "oppDiscardTool") {
+      if (
+        allStacks(s.players[other(pid)]).some(({ stack }) =>
+          stackMatchesFilter(s, stack, { hasAttachedType: "ツール" }),
+        )
+      )
+        return true;
+      continue;
+    }
+    if (op.t === "schedulePerformance") {
+      if (op.effect === "discard" || p.center) return true;
+      continue;
+    }
+    if (op.t === "draw" || op.t === "oppDraw") {
+      const deck = op.t === "draw" ? p.deck : s.players[other(pid)].deck;
+      if (deck.length > 0 && op.n > 0) return true;
       continue;
     }
     if (op.t === "turnThirdArtBackTarget") {
@@ -1780,17 +1899,17 @@ function supportOpsCanChangeState(
       // 空の山札からの検索は変化を起こせない (Q551)。
       // ただし後続の独立した能力まで打ち切らない。
       if (p.deck.length === 0) continue;
-      if (op.dest === "stage") return stageCount(p) < 6 && p.back.length < 5;
+      if (op.dest === "stage") {
+        if (remainingStageSlots(p) > 0) return true;
+        continue;
+      }
       return true;
     }
     if (op.t === "moveArchive") {
       const count = p.archive.filter((uid) =>
         cardMatchesFilter(s, pid, uid, op.filter),
       ).length;
-      if (
-        count > 0 &&
-        (op.dest !== "stage" || (stageCount(p) < 6 && p.back.length < 5))
-      )
+      if (count > 0 && (op.dest !== "stage" || remainingStageSlots(p) > 0))
         return true;
       // 回収できなくても後続のドローやエール送付は解決する (Q606/Q675)。
       // 使用条件やコストではないので、ここで使用不可と確定しない。
@@ -1813,12 +1932,19 @@ function supportOpsCanChangeState(
       if (candidates.length > 0 && (op.count ?? 1) > 0) return true;
       continue;
     }
+    if (op.t === "janken") {
+      // 10.7.2.3.7: 勝っても後続を発揮できないなら、じゃんけんだけでは
+      // サポートの使用を認めない。前後にある独立した処理は引き続き調べる。
+      if (supportOpsCanChangeState(s, pid, op.winOps, sourceStackId, isSupport))
+        return true;
+      continue;
+    }
     if (op.t === "dice") {
-      if (op.sumArtPlus || op.aggOdd) return true;
+      if (op.sumArtPlus || op.aggOdd || op.sumAtLeast) return true;
       const rolls = op.rolls ?? 1;
       const mods =
         isSupport && !op.rollsFrom
-          ? diceModifiersFor(s, pid, rolls, "(サポート)", false)
+          ? diceModifiersFor(s, pid, rolls, ["(サポート)"], false)
           : [];
       // ランダムな出目は予測せず、確定した全出目の修正だけを使用可否に反映する。
       // Q552: 後続を実行できなければ、サイコロだけを振るサポートは使えない。
@@ -1945,7 +2071,11 @@ function supportOpsCanChangeState(
       continue;
     }
     if (op.t === "heal") {
-      if (supportTargetExists(s, pid, op.target, op.filter, true)) return true;
+      if (
+        op.value !== 0 &&
+        supportTargetExists(s, pid, op.target, op.filter, true)
+      )
+        return true;
       continue;
     }
     if (op.t === "turnCostMod" || op.t === "turnArtPlus") {
@@ -1960,6 +2090,26 @@ function supportOpsCanChangeState(
     return true;
   }
   return false;
+}
+
+/** 10.7.2.3.7: サポート自身のアーカイブだけで終わる選択はできない。 */
+function canDeclineSupportEffect(
+  s: GameState,
+  ctx: EffectContextData,
+): boolean {
+  if (
+    !ctx.sourceCardUid ||
+    !s.players[ctx.player].resolvingSupports?.includes(ctx.sourceCardUid) ||
+    ctx.supportChangedState
+  )
+    return true;
+  return supportOpsCanChangeState(
+    s,
+    ctx.player,
+    ctx.rest.filter((op) => op.t !== "finishSupportCard"),
+    ctx.sourceStackId,
+    true,
+  );
 }
 
 /**
@@ -2158,7 +2308,7 @@ export function canPlaySupport(
         };
     } else if (cond.c === "archiveYellCost") {
       const totalYells = allStacks(p).reduce(
-        (acc, { stack }) => acc + stack.yells.length,
+        (acc, { stack }) => acc + yellUnits(s, stack),
         0,
       );
       if (totalYells < cond.n)
@@ -2187,7 +2337,7 @@ export function canPlaySupport(
     c.supportType === "マスコット" ||
     c.supportType === "ファン";
   if (!attaching) {
-    const program = parseEffect(rest);
+    const program = parseSupportEffect(c.id, rest);
     if (!program)
       return {
         ok: false,
@@ -2211,6 +2361,17 @@ export function canPlaySupport(
       program.ops.every((op) => op.t === "searchDeck" || op.t === "shuffleDeck")
     )
       return { ok: false, reason: "デッキにカードがありません" };
+    if (
+      p.cheerDeck.length === 0 &&
+      program.ops.some((op) => op.t === "searchCheer") &&
+      program.ops.every(
+        (op) =>
+          op.t === "chooseBind" ||
+          op.t === "searchCheer" ||
+          op.t === "shuffleCheer",
+      )
+    )
+      return { ok: false, reason: "エールデッキにカードがありません" };
     // Q98: 効果が空振りしても、支払える使用コストのアーカイブで状態が変わる。
     // コストの支払可否は上の使用条件検査で確認済み。
     const changesByCost = conditions.some(
@@ -2288,6 +2449,7 @@ export function completePlayedAttach(
   st: HolomenStack,
   handUid: string,
   pos: StagePosition,
+  parentCtx?: EffectContextData,
 ): void {
   const c = cardOf(s, handUid);
   resetAttachedCardUsage(s, handUid);
@@ -2299,22 +2461,28 @@ export function completePlayedAttach(
   );
   if (c.cardType === "support" && !passiveOf(c).full)
     log(s, pid, `⚠「${c.name}」の一部効果は自動処理未対応です`);
-  // 「手札から付けた時」トリガー
-  runOps(s, {
-    player: pid,
-    sourceStackId: st.id,
-    rest: [
-      {
-        t: "emitTriggers",
-        stackId: st.id,
-        events: ["attachedFromHand"],
-        onlyUid: handUid,
-      },
-    ],
-    label: `「${c.name}」`,
-  });
-  // 付与先ホロメンの「このホロメンに〈X〉が付いた時」ギフトトリガー
-  emitSupportAttached(s, pid, st, handUid);
+  // 10.6.3.2 / 10.8.3: 「手札から付けた時」と「このホロメンに〈X〉が付いた時」を
+  // 1つのチェックタイミングとしてまとめ、途中で入力待ちに入っても後続が割り込まないようにする。
+  const triggerOps: Op[] = [
+    {
+      t: "emitTriggers",
+      stackId: st.id,
+      events: ["attachedFromHand"],
+      onlyUid: handUid,
+    },
+    ...collectSupportAttachedOps(s, pid, st, handUid),
+  ];
+  if (parentCtx) {
+    parentCtx.sourceStackId = st.id;
+    parentCtx.rest.unshift(...triggerOps);
+  } else {
+    runOps(s, {
+      player: pid,
+      sourceStackId: st.id,
+      rest: triggerOps,
+      label: `「${c.name}」`,
+    });
+  }
 }
 
 /** サポート使用の締め: 使用履歴 (「このターンに〜を使っていた」条件用) の記録 */
@@ -2482,7 +2650,16 @@ function attachActivatedReason(
     return ab.timesPerTurn === 1
       ? "この能力はこのターンに使用済みです"
       : "この能力はこのターンの使用回数上限に達しています";
-  if (!activatedCostPayable(s, pid, entry.stack, ab.ops, supportUid))
+  if (
+    !activatedCostPayable(
+      s,
+      pid,
+      entry.stack,
+      ab.ops,
+      supportUid,
+      ab.requiresCond,
+    )
+  )
     return "能力のコストを支払えません";
   return null;
 }
@@ -2642,6 +2819,19 @@ function opponentArtTargetError(
   pid: PlayerId,
   pos: StagePosition,
 ): string | null {
+  if (pos !== "center") {
+    const opp = s.players[other(pid)];
+    if (opp.center)
+      for (const { stack, pos } of allStacks(opp)) {
+        const guard = giftOf(topCard(s, stack)).protectNonCenter;
+        if (
+          guard &&
+          giftPositionOk(pos, guard.positions) &&
+          stackMatchesFilter(s, opp.center, guard.centerFilter)
+        )
+          return "相手のセンターホロメンだけを対象にできます";
+      }
+  }
   if (pos !== "collab") {
     const opponent = other(pid);
     const opp = s.players[opponent];
@@ -2748,6 +2938,18 @@ export function artGateError(
   fromPos: "center" | "collab",
   art: HolomenCard["arts"][number],
 ): string | null {
+  if (
+    !s.players[pid].collab &&
+    st.supports.some((uid) => {
+      const card = cardOf(s, uid);
+      if (card.cardType !== "support") return false;
+      const passive = passiveOf(card);
+      return (
+        passive.requiresCollabForArt && passiveCondMatches(s, st, passive.cond)
+      );
+    })
+  )
+    return "コラボホロメンがいないためアーツを使えません";
   for (const gate of parseArtGates(art.description)) {
     if (
       gate.requireAttachedNames &&
@@ -2803,7 +3005,7 @@ export function canUseArt(
     if (!art) reason = "アーツが見つかりません";
     else
       reason =
-        artCostCheck(s, st, art.cost, art.description).reason ??
+        artCostCheck(s, st, art.cost, art.description, art.name).reason ??
         artGateError(s, pid, st, fromPos, art) ??
         (legalArtTargets(s, pid, st, art).length
           ? undefined
@@ -2833,8 +3035,19 @@ export function buildArtOps(
   fromPos: StagePosition,
 ): Op[] {
   const ops: Op[] = [];
+  const player = s.turnPlayer,
+    p = s.players[player],
+    uses = s.artUsesThisTurn[player];
+  if (
+    (cardOf(s, p.oshiUid) as OshiCard).stageOshiSkill?.name === "ゲージ溜め" &&
+    uses.at(-1)?.names.includes("獅白ぼたん")
+  ) {
+    if (uses.length === 3) ops.push({ t: "draw", n: 1 });
+    if (uses.length === 4) ops.push({ t: "artPlus", value: 30 });
+  }
   const afterDamage: Op[] = [];
   const downedOps: Op[] = [];
+  let downedTimesPerTurn: number | undefined;
   if (art.description) {
     const program = parseEffect(art.description);
     if (program) {
@@ -2847,8 +3060,13 @@ export function buildArtOps(
         program.positions.some((pos) => matchesPosition(fromPos, pos));
       for (const op of positionOk ? program.ops : []) {
         if (op.t === "if" && op.cond.c === "artDowned") downedOps.push(op);
-        else if (op.t === "healSelfPerArtDealt") afterDamage.push(op);
+        else if (op.t === "healSelfPerArtDealt" || op.t === "restDamagedTarget")
+          afterDamage.push(op);
         else ops.push(op);
+      }
+      if (downedOps.length > 0) {
+        const turnLimitMatch = art.description.match(/\[ターンに(\d+)回\]/);
+        if (turnLimitMatch) downedTimesPerTurn = Number(turnLimitMatch[1]);
       }
     } else
       log(
@@ -2865,6 +3083,7 @@ export function buildArtOps(
     targetStackId: target.id,
     artName: art.name,
     downedOps: downedOps.length ? downedOps : undefined,
+    downedTimesPerTurn,
     dealtOps: afterDamage.length ? afterDamage : undefined,
   });
   ops.push({ t: "repeatArtCheck" });
@@ -2873,20 +3092,11 @@ export function buildArtOps(
 
 /** 初回に確定した印刷上の定義から、再使用する同じアーツを復元する。 */
 function artFromContext(
-  s: GameState,
   ctx: EffectContextData,
-  source: HolomenStack,
 ): HolomenCard["arts"][number] | undefined {
-  if (ctx.artRef) {
-    const card = getCard(ctx.artRef.cardId);
-    return card.cardType === "holomen"
-      ? card.arts[ctx.artRef.index]
-      : undefined;
-  }
-  // 保存前の進行状態と、artIndexだけを組み立てる既存テストの互換経路。
-  return ctx.artIndex === undefined
-    ? undefined
-    : availableArts(s, source)[ctx.artIndex];
+  if (!ctx.artRef) return undefined;
+  const card = getCard(ctx.artRef.cardId);
+  return card.cardType === "holomen" ? card.arts[ctx.artRef.index] : undefined;
 }
 
 /** 再使用を新しい1回のアーツとして開始するため、前回だけの結果を破棄する。 */
@@ -2899,6 +3109,7 @@ function resetArtTransientContext(
   ctx.sourceStackId = sourceStackId;
   ctx.sourceCardUid = undefined;
   ctx.supportChangedState = undefined;
+  ctx.yellTransferPerformed = undefined;
   ctx.sourceSupportUid = undefined;
   ctx.grantedSupportAbility = undefined;
   ctx.artTargetStackId = targetStackId;
@@ -2907,7 +3118,10 @@ function resetArtTransientContext(
   ctx.specialDamageBatch = undefined;
   ctx.pendingRuleCauses = undefined;
   ctx.pendingLifeDamage = undefined;
+  ctx.stageEmptied = undefined;
   ctx.artBonus = 0;
+  ctx.paidHoloPower = undefined;
+  ctx.repeatDifferent = undefined;
   ctx.boundStackId = undefined;
   ctx.boundStackIds = undefined;
   ctx.bloomedFromDebut = undefined;
@@ -2925,6 +3139,7 @@ function resetArtTransientContext(
   ctx.revealedOwner = undefined;
   ctx.revealedHistory = undefined;
   ctx.milled = undefined;
+  ctx.milledYellUnits = undefined;
   ctx.replacementArchived = undefined;
   ctx.pickedCards = undefined;
   ctx.pickedCardsOwnerOnly = undefined;
@@ -2942,6 +3157,7 @@ function resetArtTransientContext(
   ctx.lastAttachedCount = undefined;
   // 前のアーツで待機した能力はrepeatArtCheck前に解決済み。
   ctx.pendingTriggers = undefined;
+  ctx.artName = artName;
   ctx.label = `アーツ「${artName}」`;
 }
 
@@ -3018,6 +3234,7 @@ function incomingDamageReplacementChoices(
     immunity &&
     order &&
     order.raw >= immunity.n &&
+    order.raw <= (immunity.max ?? Infinity) &&
     order.reduced > 0 &&
     (order.firstReduction > 0 || order.reduced < immunity.n) &&
     evalCond(
@@ -3037,7 +3254,7 @@ function incomingDamageReplacementChoices(
         order: "immunity",
         label: `ギフト「${name}」を先に適用`,
         description:
-          `${immunity.n}以上のアーツダメージを先に受けなくします。` +
+          `${immunity.n}${immunity.max ? "〜" + immunity.max : "以上"}のアーツダメージを先に受けなくします。` +
           (order.firstReduction > 0 ? "最初の一撃の軽減は残ります。" : ""),
       },
       {
@@ -3356,16 +3573,21 @@ function artDamageIgnoresReduction(
 ) {
   // 付与サポートの「このホロメンのアーツダメージは軽減されない」
   let noReduce = !!ctx.artNoReduce;
+  const noReduceIf = src && giftOf(topCard(s, src.stack)).artNoReduceIf;
+  if (noReduceIf && evalCond(s, ctx, noReduceIf)) noReduce = true;
   if (
     src &&
     target &&
     giftOf(topCard(s, src.stack)).artNoReduceArchiveTargetColor
   ) {
     const targetColors = stackColors(s, target.stack);
-    noReduce = s.players[src.player].archive.some((uid) => {
-      const c = cardOf(s, uid);
-      return c.cardType === "yell" && targetColors.includes(c.color);
-    });
+    if (
+      s.players[src.player].archive.some((uid) => {
+        const c = cardOf(s, uid);
+        return c.cardType === "yell" && targetColors.includes(c.color);
+      })
+    )
+      noReduce = true;
   }
   if (src) {
     for (const uid of src.stack.supports) {
@@ -3421,7 +3643,7 @@ function calculateArtDamage(
       if (
         tm.stackId === src.stack.id &&
         tm.specialAttack &&
-        (tm.expiresTurn ?? s.turn) >= s.turn &&
+        turnEffectActive(s, tm) &&
         targetColors.includes(tm.specialAttack.color)
       ) {
         damage += tm.specialAttack.value;
@@ -3448,7 +3670,14 @@ function calculateArtDamage(
         taken -= mod.artReduceFrom.value;
   if (taken !== 0) damage = Math.max(0, damage + taken);
   // ギフトのサイコロ軽減による無効化 (「そのダメージを受けない」)
-  if (op.negate && !noReduce) damage = 0;
+  if (
+    !noReduce &&
+    (op.negate ||
+      (src &&
+        topCard(s, src.stack).buzz &&
+        giftOf(topCard(s, target.stack)).immuneFromBuzz))
+  )
+    damage = 0;
   const reduced = noReduce ? 0 : (op.extraReduce ?? 0);
   if (reduced > 0) damage = Math.max(0, damage - reduced);
   // 「最初に受けるアーツダメージ-X」のターン修正 (消費型)
@@ -3477,6 +3706,7 @@ function applyArtDamageImmunity(
     !noReduce &&
     immune &&
     damage >= immune.n &&
+    damage <= (immune.max ?? Infinity) &&
     evalCond(
       s,
       {
@@ -3499,11 +3729,12 @@ function calculateSpecialDamage(
   apply: Extract<Prompt, { type: "effectTarget" }>["apply"] & { t: "special" },
   beforeReduction = false,
 ) {
-  // 発生源の「与える特殊ダメージ+X」パッシブ
+  // 発生源の「与える特殊ダメージ+X」パッシブ (5.19.1: 能力追加でないサポート能力には乗らない)
   let dealtPlus = 0;
-  const srcEntry = ctx.sourceStackId
+  const rawSrcEntry = ctx.sourceStackId
     ? findStackById(s, ctx.sourceStackId)
     : null;
+  const srcEntry = isSupportAbilitySource(s, ctx) ? null : rawSrcEntry;
   if (srcEntry && srcEntry.player !== entry.player) {
     for (const uid of srcEntry.stack.supports) {
       const c = cardOf(s, uid);
@@ -3564,26 +3795,25 @@ function calculateSpecialDamage(
       if (
         tm.stackId === srcEntry.stack.id &&
         tm.specialPlus &&
-        (tm.expiresTurn ?? s.turn) >= s.turn
+        turnEffectActive(s, tm)
       )
         dealtPlus += tm.specialPlus;
     }
   }
   // 情報を参照する軽減条件には最終情報を使う。場を離れた付属・ギフトは復活させない。
   const sourceInfo =
-    srcEntry ??
+    rawSrcEntry ??
     (ctx.sourceStackId ? s.lastKnownHolomen?.[ctx.sourceStackId] : null);
   const taken = damageTakenDeltaOf(s, entry, {
     art: false,
     source: sourceInfo,
     noReduce: beforeReduction,
   });
+  // 負の値を参照した特殊ダメージは、加算・軽減の前に0として扱う (1.3.2.2.1)。
+  const base = Math.max(0, apply.dmg);
   const dmg = Math.max(
     0,
-    apply.dmg +
-      dealtPlus +
-      taken -
-      (beforeReduction ? 0 : (apply.extraReduce ?? 0)),
+    base + dealtPlus + taken - (beforeReduction ? 0 : (apply.extraReduce ?? 0)),
   );
   return dmg;
 }
@@ -3803,17 +4033,19 @@ function recordSpecialDamage(
     damage,
     opponentTargetCount,
   });
-  deferRuleDown(ctx, {
-    player: ctx.player,
-    // 待機能力の発生源が既にダウンしていても、ホロメン由来の記録は残す。
-    // サポート自身や推しスキルによるダメージはホロメン由来にしない。
-    sourceStackId:
-      !isSupportAbilitySource(s, ctx) && !ctx.originOshiSkill
-        ? ctx.sourceStackId
-        : undefined,
-    targetStackId: entry.stack.id,
-    noLifeTargetStackId: noLife ? entry.stack.id : undefined,
-  });
+  // 1.3.2.2 / 5.22.4: 0ダメージは与えた事象にならないため、既存のダウン原因を上書きしない。
+  if (damage > 0)
+    deferRuleDown(ctx, {
+      player: ctx.player,
+      // 待機能力の発生源が既にダウンしていても、ホロメン由来の記録は残す。
+      // サポート自身や推しスキルによるダメージはホロメン由来にしない。
+      sourceStackId:
+        !isSupportAbilitySource(s, ctx) && !ctx.originOshiSkill
+          ? ctx.sourceStackId
+          : undefined,
+      targetStackId: entry.stack.id,
+      noLifeTargetStackId: noLife ? entry.stack.id : undefined,
+    });
 }
 
 /** 対象へ効果を適用する */
@@ -3965,7 +4197,7 @@ export function applyToStack(
       entry.stack.damage =
         healAmount === "all" ? 0 : Math.max(0, entry.stack.damage - healAmount);
       const healed = before - entry.stack.damage;
-      ctx.healed = (ctx.healed ?? 0) + healed;
+      ctx.healed = (ctx.healed ?? 0) + Math.max(0, healed);
       // HPが減っていないホロメンも選べる (公式QA Q60・Q67)。その場合は
       // 「回復した扱いにはならない」ので、0回復と書かずに理由を示す。
       log(
@@ -3973,9 +4205,11 @@ export function applyToStack(
         entry.player,
         healed > 0
           ? `${targetName}のHPを${healed}回復`
-          : `${targetName}はHPが減っていないため回復しませんでした`,
+          : healed < 0
+            ? `${targetName}の回復処理によりHPが${effectiveMaxHp(s, entry.stack)}になりました`
+            : `${targetName}はHPが減っていないため回復しませんでした`,
       );
-      if (healed > 0)
+      if (healed > 0 && ctx.player === entry.player)
         ctx.rest.unshift({
           t: "runTriggerAbilities",
           player: entry.player,
@@ -4002,18 +4236,19 @@ export function applyToStack(
     case "toDeckBottom": {
       const ownerP = s.players[entry.player];
       // 付属エールの退場時アーカイブは11.4.1のルール処理。能力によるアーカイブではない。
+      removeStack(s, ownerP, entry.pos);
+      if (allStacks(ownerP).length === 0) ctx.stageEmptied = true;
       const yellAbilities =
         entry.stack.yells.length > 0
           ? collectYellArchivedTriggerAbilities(s, entry.player)
           : [];
-      removeStack(s, ownerP, entry.pos);
       // ステージを離れる場合、移動するのは一番上のカードだけ。下のホロメンと付属カードはアーカイブ (4.4.7)
       ownerP.deck.push(entry.stack.cards[0]);
-      ownerP.archive.push(
+      putInArchive(s, ownerP, [
         ...entry.stack.cards.slice(1),
         ...entry.stack.yells,
         ...entry.stack.supports,
-      );
+      ]);
       if (entry.stack.yells.length > 0)
         s.stageYellArchivedThisTurn[entry.player] = true;
       s.turnModifiers = s.turnModifiers.filter(
@@ -4026,6 +4261,7 @@ export function applyToStack(
         s,
         entry.player,
         entry.stack,
+        ctx.player === entry.player,
       );
       const abilities = [...yellAbilities, ...returnedAbilities];
       if (abilities.length > 0)
@@ -4090,7 +4326,8 @@ export function applyToStack(
         break;
       }
       const max = effectiveMaxHp(s, entry.stack);
-      entry.stack.damage = Math.max(0, max - apply.value);
+      // 1.3.2.4 / 4.4.5.4: HP指定は回復ではない。指定HPが最大HPを超える時も値を保持する。
+      entry.stack.damage = max - apply.value;
       log(s, entry.player, `${targetName}の残りHPを${apply.value}にしました`);
       deferRuleDown(ctx, {
         player: ctx.player,
@@ -4242,10 +4479,9 @@ export function applyToStack(
     }
     case "down": {
       log(s, entry.player, `${targetName}は効果によりダウンしました`);
-      entry.stack.damage = Math.max(
-        entry.stack.damage,
-        effectiveMaxHp(s, entry.stack),
-      );
+      // 4.4.9 / 5.4.1: 「ダウンさせる」はダメージや残りHPの変更ではない。
+      // ダウン時能力の解決中も元の数値を保ち、11.3ではHPと独立に判定する。
+      entry.stack.downState = true;
       deferRuleDown(ctx, {
         player: ctx.player,
         sourceStackId: ctx.sourceStackId,
@@ -4341,6 +4577,14 @@ function reactiveSkillPlayableCost(
     p.holoPower.length < cost
   )
     return null;
+  const r = skill ? parseOshiReactive(skill.description) : null;
+  if (
+    r &&
+    "extraCond" in r &&
+    r.extraCond &&
+    !evalCond(s, { player: pid, rest: [], label: "" }, r.extraCond)
+  )
+    return null;
   return cost;
 }
 
@@ -4398,7 +4642,7 @@ export function resolveReactiveSkill(
   finishIncomingDamageReplacement(prompt.ctx, prompt.damageReplacementId);
   if (use) {
     const p = s.players[pid];
-    p.archive.push(...p.holoPower.splice(0, prompt.cost));
+    putInArchive(s, p, p.holoPower.splice(0, prompt.cost), true);
     if (prompt.sp) {
       p.usedSpOshiSkill = true;
       p.usedSpOshiSkillThisTurn = true;
@@ -4509,6 +4753,12 @@ function specialScaleCount(
 ): number {
   const p = s.players[ctx.player];
   switch (scale.kind) {
+    case "boundYell": {
+      const bound = ctx.boundStackId
+        ? findStackById(s, ctx.boundStackId)
+        : null;
+      return bound ? yellUnits(s, bound.stack) : 0;
+    }
     case "stageYell":
       return stageYellCount(s, ctx.player);
     case "stageTagDistinct":
@@ -4537,7 +4787,7 @@ function specialScaleCount(
         p.back.filter((stack) => topCard(s, stack).tags.includes(scale.tag)),
       );
     case "milled":
-      return (ctx.milled ?? []).length;
+      return ctx.milledYellUnits ?? (ctx.milled ?? []).length;
     case "diceRolls":
       return Object.values(s.diceRollsThisTurn[ctx.player]).reduce(
         (a, b) => a + b,
@@ -4550,7 +4800,8 @@ function specialScaleCount(
         ),
       ).length;
     case "centerNameStacked":
-      return p.center && scale.names.includes(topCard(s, p.center).name)
+      return p.center &&
+        stackNames(s, p.center).some((n) => scale.names.includes(n))
         ? p.center.cards.length - 1
         : 0;
   }
@@ -4602,7 +4853,7 @@ function diceModifiersFor(
   s: GameState,
   player: PlayerId,
   rolls: number,
-  rollerName: string,
+  rollerNames: readonly string[],
   fromOshi: boolean,
 ) {
   const oshiName = cardOf(s, s.players[player].oshiUid).name;
@@ -4613,9 +4864,21 @@ function diceModifiersFor(
       (!dm.rollsAtLeast || rolls >= dm.rollsAtLeast) &&
       (!dm.rollsExactly || rolls === dm.rollsExactly) &&
       (!dm.names ||
-        dm.names.includes(rollerName) ||
+        rollerNames.some((name) => dm.names!.includes(name)) ||
         (fromOshi && dm.names.includes(oshiName))),
   );
+}
+
+/** 出目が枚数や加算値を決める効果を、一度の処理にまとめる。 */
+function scaledDiceEffect(ops: Op[], times: number) {
+  if (ops.length !== 1) return;
+  const [op] = ops;
+  if (op.t === "archiveHand" && op.max === undefined)
+    return { ...op, n: op.n * times };
+  if (op.t === "millDeck" && op.max === undefined && !op.optional)
+    return { ...op, n: op.n * times };
+  if (op.t === "turnArtPlus" && op.target === "bound")
+    return { ...op, value: op.value * times };
 }
 
 /** 出目の合計と条件に合う回数を混同しないよう、能力が参照する集計を記録する。 */
@@ -4642,7 +4905,7 @@ function diceResultSummaries(
   if (op.aggOdd) count("奇数", (result) => result % 2 === 1);
   const countsOdd =
     !!op.aggOdd || op.branches.some(({ cond }) => cond === "odd");
-  for (const { cond } of op.branches) {
+  for (const { cond, ops } of op.branches) {
     if (cond === "eqBothLife") continue;
     if (cond === "odd") count("奇数", (result) => result % 2 === 1);
     else if (cond === "even") {
@@ -4665,15 +4928,32 @@ function diceResultSummaries(
       count(`${cond.ge}以上が出た回数`, (result) => result >= cond.ge);
     else if ("le" in cond)
       count(`${cond.le}以下が出た回数`, (result) => result <= cond.le);
-    else
-      summaries.set(`出目${cond.perValue}ごとの効果`, {
-        label: `出目${cond.perValue}ごとの効果`,
-        value: results.reduce(
-          (sum, result) => sum + Math.floor(result / cond.perValue),
-          0,
-        ),
-        unit: "回",
-      });
+    else {
+      const times = results.reduce(
+        (sum, result) => sum + Math.floor(result / cond.perValue),
+        0,
+      );
+      const effect = scaledDiceEffect(ops, times);
+      let summary: DiceResultSummary;
+      if (!effect)
+        summary = {
+          label: `出目${cond.perValue}ごとの効果`,
+          value: times,
+          unit: "回",
+        };
+      else if (effect.t === "turnArtPlus")
+        summary = { label: "アーツの加算値", value: effect.value };
+      else
+        summary = {
+          label:
+            effect.t === "millDeck"
+              ? "デッキのアーカイブ指定枚数"
+              : "アーカイブの指定枚数",
+          value: effect.n,
+          unit: "枚",
+        };
+      summaries.set(summary.label, summary);
+    }
   }
   return [...summaries.values()];
 }
@@ -4719,6 +4999,7 @@ function abortEffectRest(ctx: EffectContextData): void {
     (op) =>
       op.t === "artDamage" ||
       op.t === "checkRuleTiming" ||
+      op.t === "continueRuleProcessing" ||
       op.t === "resume" ||
       op.t === "finishSupportCard" ||
       op.t === "emitOshiSkillUsed",
@@ -4735,6 +5016,7 @@ function captureTriggerContexts(
     pendingTriggers: _pending,
     pendingRuleCauses: _causes,
     pendingLifeDamage: _life,
+    stageEmptied: _stage,
     specialDamageBatch: _batch,
     ...eventContext
   } = ctx;
@@ -4742,6 +5024,46 @@ function captureTriggerContexts(
   return abilities.map((ability) =>
     ability.eventContext ? ability : { ...ability, eventContext: snapshot },
   );
+}
+
+/** 中断先のダメージ処理が残る間は、元の能力を再開してからチェックする。 */
+function hasPendingDamage(ctx: EffectContextData): boolean {
+  return ctx.rest.some(
+    (op) =>
+      op.t === "artDamage" ||
+      op.t === "specialToStack" ||
+      (op.t === "resume" && hasPendingDamage(op.inner)),
+  );
+}
+
+/** 置換中の推し使用等で待機した能力を、未完了のダメージ処理へ引き継ぐ。 */
+function deferInterruptedDamageChecks(ctx: EffectContextData): void {
+  const next = ctx.rest[0];
+  if (next?.t !== "resume" || !hasPendingDamage(next.inner)) return;
+  const parent = next.inner;
+  if (ctx.stageEmptied) {
+    parent.stageEmptied = true;
+    ctx.stageEmptied = undefined;
+  }
+  if (ctx.pendingTriggers?.length) {
+    (parent.pendingTriggers ??= []).push(
+      ...ctx.pendingTriggers.map((group) => ({
+        ...group,
+        abilities: captureTriggerContexts(ctx, group.abilities),
+      })),
+    );
+    ctx.pendingTriggers = undefined;
+  }
+  if (ctx.pendingRuleCauses !== undefined) {
+    Object.assign((parent.pendingRuleCauses ??= {}), ctx.pendingRuleCauses);
+    ctx.pendingRuleCauses = undefined;
+  }
+  if (ctx.pendingLifeDamage !== undefined) {
+    const life = (parent.pendingLifeDamage ??= [0, 0]);
+    life[0] += ctx.pendingLifeDamage[0];
+    life[1] += ctx.pendingLifeDamage[1];
+    ctx.pendingLifeDamage = undefined;
+  }
 }
 
 /**
@@ -4780,6 +5102,7 @@ export function runTriggerAbility(
     ...(ability.eventContext ?? ctx),
     rest: [],
     pendingTriggers: undefined,
+    stageEmptied: undefined,
   };
   runOps(s, {
     ...structuredClone(eventContext),
@@ -4810,6 +5133,17 @@ function hiddenPickNeedsCardInfo(
     // エールデッキのカードがエールであることは、内容を見なくても分かる。
     return !(source === "cheer" && key === "kind" && value === "yell");
   });
+}
+
+/** 検索者は、条件に合わないカードも同じ山から確認できる（Q296・5.11.2）。 */
+function deckSearchPreview(s: GameState, deck: string[], choices: string[]) {
+  const selectable = new Set(choices);
+  return deck
+    .filter((uid) => !selectable.has(uid))
+    .map((uid) => ({
+      cardId: s.uidToCard[uid],
+      artworkKey: s.uidToArtwork[uid],
+    }));
 }
 
 function millCountChoice(
@@ -4875,20 +5209,77 @@ function offerHandArchiveReplacement(
   return true;
 }
 
+/** 領域を問わずアーカイブに置いた時点で誘発を記録する。
+ * 使用中の能力が完了する前にホロパワーの支払い札を取り除かない。 */
+export function putInArchive(
+  s: GameState,
+  owner: GameState["players"][number],
+  uids: string[],
+  fromPower = false,
+) {
+  owner.archive.push(...uids);
+  const player = s.turnPlayer;
+  if (owner !== s.players[player] || !uids.length) return;
+  // 非公開のホロパワーを使うCPUの確定手探索では、未知の札のギフトを仮定しない。
+  const revealed = uids.filter((uid) => Object.hasOwn(s.uidToCard, uid));
+  if (fromPower)
+    for (const uid of revealed) {
+      const card = cardOf(s, uid);
+      if (card.cardType === "holomen" && giftOf(card).recoverFromPower)
+        (s.pendingArchiveGifts ??= []).push({ player, uid });
+    }
+  for (const { stack, pos } of allStacks(owner)) {
+    const gift = giftOf(topCard(s, stack)).drawOnArchivedSupport;
+    if (
+      !gift ||
+      !giftPositionOk(pos, gift.positions) ||
+      !revealed.some((uid) =>
+        cardMatchesFilter(s, player, uid, { kind: "サポート", tag: gift.tag }),
+      )
+    )
+      continue;
+    const key = `archiveGift:${stack.cards[0]}`;
+    if ((s.usedTriggersThisTurn[key] ?? 0) >= gift.timesPerTurn) continue;
+    s.usedTriggersThisTurn[key] = (s.usedTriggersThisTurn[key] ?? 0) + 1;
+    (s.pendingArchiveGifts ??= []).push({ player, sourceId: stack.id });
+  }
+}
+function resolveArchiveGifts(s: GameState) {
+  const queue = s.pendingArchiveGifts;
+  if (!queue?.length) return;
+  s.pendingArchiveGifts = undefined;
+  for (const { player, uid } of queue) {
+    const p = s.players[player];
+    if (uid) {
+      const index = p.archive.indexOf(uid);
+      if (index < 0) continue;
+      p.archive.splice(index, 1);
+      p.hand.push(uid);
+      log(s, player, `ギフトで${cardLogLabel(s, uid)}を手札に加えました`);
+    } else if (p.deck.length) {
+      p.hand.push(p.deck.shift()!);
+      logDraw(s, player, "ギフトでデッキを1枚引きました", 1);
+    }
+  }
+}
 export function runOps(s: GameState, ctx: EffectContextData): void {
   while (
     ctx.rest.length > 0 ||
     (ctx.pendingTriggers?.length ?? 0) > 0 ||
     ctx.pendingRuleCauses !== undefined ||
-    ctx.pendingLifeDamage !== undefined
+    ctx.pendingLifeDamage !== undefined ||
+    ctx.stageEmptied
   ) {
     if (s.phase !== "playing") return;
+    // 11.1.2 / 12.3.4: 置換能力だけの終了を、元の能力の終了と扱わない。
+    deferInterruptedDamageChecks(ctx);
     // 入力待ちや部分処理の途中では解決せず、能力の終わりで待機能力を処理する。
     // resume先へ戻る前と、次のアーツを再使用する前にもチェックが必要。
     if (
       (ctx.pendingTriggers?.length ||
         ctx.pendingRuleCauses ||
-        ctx.pendingLifeDamage) &&
+        ctx.pendingLifeDamage ||
+        ctx.stageEmptied) &&
       (!ctx.rest.length ||
         ctx.rest[0].t === "resume" ||
         ctx.rest[0].t === "repeatArtCheck")
@@ -4900,6 +5291,193 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
     const p = s.players[ctx.player];
     engineObserver?.op?.(op.t);
     switch (op.t) {
+      case "returnTopLife": {
+        if (
+          p.life.length &&
+          !(
+            p.life.length <= 3 &&
+            p.collab &&
+            stackNames(s, p.collab).includes("一条莉々華")
+          )
+        ) {
+          p.cheerDeck.push(p.life.shift()!);
+          logEffect(
+            s,
+            ctx.player,
+            `${ctx.label}でライフの上から1枚をエールデッキの下に戻しました`,
+            ctx.label,
+            { sourceOshi: true },
+          );
+        }
+        break;
+      }
+      case "recoverPaidHoloPower": {
+        const uids = (ctx.paidHoloPower ?? []).filter((uid) =>
+          p.archive.includes(uid),
+        );
+        if (uids.length)
+          ctx.rest.unshift({
+            t: "moveArchive",
+            filter: { uids },
+            min: 1,
+            max: 1,
+            dest: "hand",
+          });
+        break;
+      }
+      case "setOshiCost":
+        if ((cardOf(s, p.oshiUid) as OshiCard).spOshiSkill?.cost === op.from)
+          (s.turnSkillCosts ??= {})[op.name] = op.cost;
+        break;
+      case "swapOnCenterDown":
+        s.swapOnCenterDown = op.name;
+        break;
+      case "schedulePerformance": {
+        const own = op.effect === "discard";
+        if (own || p.center)
+          (s.performanceDelays ??= []).push({
+            owner: ctx.player,
+            triggerPlayer: own ? ctx.player : other(ctx.player),
+            centerId: own ? undefined : p.center!.id,
+            discard: own ? op.n : undefined,
+          });
+        break;
+      }
+      case "restScheduledCenter": {
+        if (!p.collab || p.center?.id !== op.id) break;
+        ctx.boundStackIds = [op.id];
+        ctx.boundStackId = op.id;
+        ctx.rest.unshift(
+          { t: "boundRestToBack" },
+          { t: "noActivateNextReset" },
+        );
+        break;
+      }
+      case "drawPerRecipient": {
+        const n = new Set(ctx.attachedToStackIds).size;
+        if (n) ctx.rest.unshift({ t: "draw", n });
+        break;
+      }
+      case "oppArchiveHoloPower": {
+        const opp = s.players[other(ctx.player)],
+          cards = opp.holoPower.splice(0, op.n);
+        putInArchive(s, opp, cards, true);
+        log(
+          s,
+          other(ctx.player),
+          `ホロパワー${cards.length}枚をアーカイブしました`,
+        );
+        break;
+      }
+      case "oppDiscardTool":
+      case "oppArchiveToBottom": {
+        const opponent = other(ctx.player),
+          opp = s.players[opponent],
+          tool = op.t === "oppDiscardTool";
+        const uids = tool
+          ? allStacks(opp).flatMap(({ stack }) =>
+              stack.supports.filter((uid) =>
+                cardMatchesFilter(s, opponent, uid, { kind: "ツール" }),
+              ),
+            )
+          : opp.archive.filter((uid) => cardOf(s, uid).cardType !== "yell");
+        if (!uids.length) break;
+        pushPrompt(s, {
+          type: "effectPickCard",
+          player: tool ? opponent : ctx.player,
+          uids,
+          pickMin: 1,
+          pickMax: 1,
+          from: tool ? "stageSupports" : "archive",
+          dest: tool ? "archive" : "deckBottom",
+          archiveOwner: opponent,
+          supportOwner: opponent,
+          restTo: "none",
+          ctx,
+        });
+        return;
+      }
+      case "sendOppYell": {
+        const opponent = other(ctx.player),
+          opp = s.players[opponent];
+        if (!allStacks(opp).length) break;
+        if (op.max) {
+          const uids = opp.archive.filter(
+            (uid) => cardOf(s, uid).cardType === "yell",
+          );
+          if (!uids.length) break;
+          pushPrompt(s, {
+            type: "effectPickCard",
+            player: ctx.player,
+            uids,
+            pickMin: 1,
+            pickMax: Math.min(uids.length, op.max),
+            from: "archive",
+            archiveOwner: opponent,
+            cheerTargetPlayer: opponent,
+            sameTarget: true,
+            dest: "cheerAssign",
+            restTo: "none",
+            ctx,
+          });
+          return;
+        }
+        if (opp.cheerDeck.length)
+          ctx.rest.unshift(
+            { t: "chooseBind", scope: "opp" },
+            { t: "attachOppYell", n: op.n, drawPerSent: op.drawPerSent },
+          );
+        break;
+      }
+      case "attachOppYell": {
+        const opponent = other(ctx.player),
+          opp = s.players[opponent],
+          target = ctx.boundStackId ? findStackById(s, ctx.boundStackId) : null;
+        if (target?.player !== opponent) break;
+        const cards = opp.cheerDeck.splice(0, op.n);
+        target.stack.yells.push(...cards);
+        log(
+          s,
+          ctx.player,
+          `相手の${positionedHolomenName(s, target.pos, target.stack)}にエール${cards.length}枚を送りました`,
+        );
+        if (op.drawPerSent && cards.length)
+          ctx.rest.unshift({ t: "draw", n: cards.length });
+        for (const _uid of cards)
+          ctx.rest.unshift({
+            t: "runTriggerAbilities",
+            player: opponent,
+            abilities: collectTriggerAbilities(s, target, ["yellAttached"]),
+          });
+        break;
+      }
+      case "restDamagedTarget": {
+        if (ctx.artTargetStackId && s.downsPrevTurn[ctx.player] > 0) {
+          ctx.boundStackIds = [ctx.artTargetStackId];
+          ctx.boundStackId = ctx.artTargetStackId;
+          ctx.rest.unshift(
+            { t: "boundRestToBack" },
+            { t: "noActivateNextReset" },
+          );
+        }
+        break;
+      }
+      case "repeatAfterArt": {
+        if (op.different) {
+          ctx.repeatDifferent = true;
+          break;
+        }
+        const key = `artRepeat:${ctx.sourceStackId}:${ctx.artName}`;
+        if (!s.usedTriggersThisTurn[key]) {
+          s.usedTriggersThisTurn[key] = 1;
+          ctx.rest.unshift({
+            t: "repeatArtGrant",
+            target: "self",
+            optional: true,
+          });
+        }
+        break;
+      }
       case "turnBloomLevel": {
         if (ctx.boundStackId && findStackById(s, ctx.boundStackId))
           s.turnModifiers.push({
@@ -4927,6 +5505,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         if (index < 0) break;
         const incoming = opponent.back[index],
           outgoing = opponent.collab;
+        if (
+          hasNoSwitch(s, incoming) ||
+          (outgoing && hasNoSwitch(s, outgoing))
+        ) {
+          log(s, ctx.player, `${ctx.label}: 効果により移動・交代できません`);
+          break;
+        }
         opponent.collab = incoming;
         if (outgoing) opponent.back[index] = outgoing;
         else opponent.back.splice(index, 1);
@@ -4960,11 +5545,12 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const owner = s.players[e.player];
         owner.hand.push(...e.stack.cards);
         // 付属エールの退場時アーカイブは11.4.1のルール処理。能力によるアーカイブではない。
+        removeStack(s, owner, e.pos);
+        if (allStacks(owner).length === 0) ctx.stageEmptied = true;
         const abilities = e.stack.yells.length
           ? collectYellArchivedTriggerAbilities(s, e.player)
           : [];
-        removeStack(s, owner, e.pos);
-        owner.archive.push(...e.stack.yells, ...e.stack.supports);
+        putInArchive(s, owner, [...e.stack.yells, ...e.stack.supports]);
         if (e.stack.yells.length) s.stageYellArchivedThisTurn[e.player] = true;
         s.turnModifiers = s.turnModifiers.filter(
           (m) => m.stackId !== e.stack.id,
@@ -5026,6 +5612,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           from: "stageYells",
           ctx,
           yellOwner: pid,
+          orderMatters: true,
           orderLabel: "エールデッキの下に戻す順に選んでください",
         });
         return;
@@ -5218,9 +5805,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           : null;
         let count =
           op.per === "centerYell"
-            ? (p.center?.yells.length ?? 0)
+            ? p.center
+              ? yellUnits(s, p.center)
+              : 0
             : op.per === "selfYell"
-              ? (srcEntry?.stack.yells.length ?? 0)
+              ? srcEntry
+                ? yellUnits(s, srcEntry.stack)
+                : 0
               : op.per === "selfYellColor"
                 ? (srcEntry?.stack.yells.filter((u) =>
                     yellOnIs(s, srcEntry.stack, u, op.color!),
@@ -5259,7 +5850,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                             ? s.usedSupportTypesThisTurn[ctx.player].length
                             : op.per === "stageYell"
                               ? allStacks(p).reduce(
-                                  (acc, { stack }) => acc + stack.yells.length,
+                                  (acc, { stack }) => acc + yellUnits(s, stack),
                                   0,
                                 )
                               : (ctx.revealed ?? []).filter(
@@ -5318,7 +5909,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         }
         const n = Math.min(op.n, p.deck.length);
         const milled = p.deck.splice(0, n);
-        p.archive.push(...milled);
+        putInArchive(s, p, milled);
         ctx.milled = milled;
         countDeckArchived(s, ctx.player, n);
         log(
@@ -5369,9 +5960,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         break;
       }
       case "revealedTo": {
-        ctx.revealedHistory = true;
         // ホロパワーから公開したカードをホロパワーの下に戻す
         if (op.dest === "holoBottom") {
+          ctx.revealedHistory = true;
           const movableH = (ctx.revealed ?? []).filter((u) =>
             p.holoPower.includes(u),
           );
@@ -5388,11 +5979,14 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         // まだデッキに残っている公開カードだけ移動する (二重移動防止)。
         // ctx.revealed 自体は後続の条件参照 (revealedSome等) のため保持する
         const movable = (ctx.revealed ?? []).filter((u) => p.deck.includes(u));
-        if (movable.length === 0) break;
+        if (movable.length === 0) {
+          ctx.revealedHistory = true;
+          break;
+        }
         if (
           op.dest === "archive" &&
           !op.replacementChecked &&
-          ctx.artIndex !== undefined
+          ctx.artRef !== undefined
         ) {
           const source = findStackById(
             s,
@@ -5457,9 +6051,10 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           });
           return;
         }
+        ctx.revealedHistory = true;
         p.deck = p.deck.filter((u) => !movable.includes(u));
         if (op.dest === "archive") {
-          p.archive.push(...movable);
+          putInArchive(s, p, movable);
           countDeckArchived(s, ctx.player, movable.length);
           log(s, ctx.player, `公開した${movable.length}枚をアーカイブしました`);
         } else if (op.dest === "hand") {
@@ -5486,8 +6081,12 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const uids = archiveStageYellCandidates(s, ctx.player, op);
         // 「アーカイブするエール1枚のかわりに、この付与サポートをアーカイブできる」
         // 肩代わり。エールが別のホロメンに付いていても、能力の発生源に付いている
-        // カードで代替できる (総合ルール10.11.4)
-        if (op.n > 0) {
+        // カードで代替できる (総合ルール10.11.4 / 10.13.2 / 5.19.1)
+        if (
+          op.n > 0 &&
+          !ctx.originOshiSkill &&
+          !isSupportAbilitySource(s, ctx)
+        ) {
           const holder = ctx.sourceStackId
             ? findStackById(s, ctx.sourceStackId)
             : null;
@@ -5496,7 +6095,17 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             ? yellArchiveSubUids(
                 s,
                 holder.stack,
-                (color) => (op.yellColor ? op.yellColor === color : true),
+                (color) =>
+                  op.yellColor
+                    ? op.yellColor === color
+                    : allStacks(p).some(
+                        ({ pos, stack }) =>
+                          (!op.pos ||
+                            (op.pos === "back" && typeof pos !== "string")) &&
+                          (!op.stackFilter ||
+                            stackMatchesFilter(s, stack, op.stackFilter)) &&
+                          stack.yells.some((u) => yellOnIs(s, stack, u, color)),
+                      ),
                 skip,
               )[0]
             : undefined;
@@ -5513,7 +6122,12 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                   supportUid: subUid,
                 },
                 { t: "archiveSelfSupport" },
-                { t: "setSource", stackId: holder.stack.id },
+                {
+                  t: "setSource",
+                  stackId: holder.stack.id,
+                  supportUid: ctx.sourceSupportUid,
+                  grantedSupportAbility: ctx.grantedSupportAbility,
+                },
                 { ...op, n: op.n - 1, subSkipUids: [...skip] },
               ],
               elseOps: [{ ...op, subSkipUids: [...skip, subUid] }],
@@ -5523,13 +6137,21 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           }
         }
         if (op.n === 0) break;
+        if (!op.partial && uids.length < op.n) {
+          log(
+            s,
+            ctx.player,
+            `${ctx.label}: 条件に合うエールが足りずアーカイブできません`,
+          );
+          abortEffectRest(ctx);
+          break;
+        }
         if (uids.length === 0) {
           log(
             s,
             ctx.player,
             `${ctx.label}: 条件に合うエールがないためアーカイブできません`,
           );
-          abortEffectRest(ctx);
           break;
         }
         const pick = Math.min(op.n, uids.length);
@@ -5548,7 +6170,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       }
       case "specialPerOppCenterYell": {
         const oppP = s.players[other(ctx.player)];
-        const yells = oppP.center?.yells.length ?? 0;
+        const yells = oppP.center ? yellUnits(s, oppP.center) : 0;
         const dmg = op.per * yells;
         ctx.rest.unshift({ t: "special", dmg, target: op.target });
         break;
@@ -5566,7 +6188,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
               ).length,
             0,
           );
-        const n = Math.min(count * op.n, p.deck.length);
+        const total = count * op.n;
+        if (total === 0) break;
+        const n = Math.min(total, p.deck.length);
         p.hand.push(...p.deck.splice(0, n));
         logDraw(s, ctx.player, `${ctx.label}: ${n}枚ドローしました`, n);
         break;
@@ -5617,20 +6241,14 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           return;
         }
         const archived = p.holoPower.splice(0, op.min);
-        p.archive.push(...archived);
-        ctx.pickedCards = [
-          ...(op.accumulate ? (ctx.pickedCards ?? []) : []),
-          ...archived,
-        ];
+        putInArchive(s, p, archived, true);
+        ctx.pickedCards = [...archived];
         ctx.pickedCardsOwnerOnly = false;
         ctx.pickedCardsOwner = ctx.player;
         // Xコストの実支払いを、枚数比例と「N枚以上」の条件へ引き継ぐ。
         ctx.milled = [...ctx.pickedCards];
         if (op.forHandReplacement) {
-          ctx.replacementArchived = [
-            ...(op.accumulate ? (ctx.replacementArchived ?? []) : []),
-            ...archived,
-          ];
+          ctx.replacementArchived = [...archived];
           ctx.milled = [...ctx.replacementArchived];
         }
         log(s, ctx.player, `ホロパワーの上から${op.min}枚をアーカイブしました`);
@@ -5712,7 +6330,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           abortEffectRest(ctx);
           break;
         }
-        p.archive.push(...p.holoPower.splice(0, op.n));
+        putInArchive(s, p, p.holoPower.splice(0, op.n), true);
         log(s, ctx.player, `ホロパワーの上から${op.n}枚をアーカイブしました`);
         break;
       }
@@ -5734,11 +6352,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "devolve":
       case "turnNoSwitch":
       case "setHp": {
-        if (
-          op.t === "special" &&
-          op.scaleBy &&
-          (op.scaleMax !== undefined || op.scaleBy.kind === "stageYell")
-        ) {
+        if (op.t === "special" && op.scaleBy) {
           op.dmg *= Math.min(
             specialScaleCount(s, ctx, op.scaleBy),
             op.scaleMax ?? Number.POSITIVE_INFINITY,
@@ -5770,16 +6384,25 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                           dmg:
                             op.dmgFrom === "boundDamage"
                               ? ctx.boundStackId
-                                ? (findStackById(s, ctx.boundStackId)?.stack
-                                    .damage ?? 0)
+                                ? Math.max(
+                                    0,
+                                    findStackById(s, ctx.boundStackId)?.stack
+                                      .damage ?? 0,
+                                  )
                                 : 0
                               : op.dmgFrom === "oppCenterDamage"
-                                ? (s.players[other(ctx.player)].center
-                                    ?.damage ?? 0)
+                                ? Math.max(
+                                    0,
+                                    s.players[other(ctx.player)].center
+                                      ?.damage ?? 0,
+                                  )
                                 : op.dmgFrom === "artTargetDamage"
                                   ? ctx.artTargetStackId
-                                    ? (findStackById(s, ctx.artTargetStackId)
-                                        ?.stack.damage ?? 0)
+                                    ? Math.max(
+                                        0,
+                                        findStackById(s, ctx.artTargetStackId)
+                                          ?.stack.damage ?? 0,
+                                      )
                                     : 0
                                   : op.dmgFrom === "overkill"
                                     ? (ctx.lastOverkill ?? 0)
@@ -5789,7 +6412,8 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                                         ? s.players[
                                             other(ctx.player)
                                           ].back.reduce(
-                                            (acc, st) => acc + st.damage,
+                                            (acc, st) =>
+                                              acc + Math.max(0, st.damage),
                                             0,
                                           )
                                         : op.dmgFrom === "healed"
@@ -5797,141 +6421,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                                               (ctx.healed ?? 0) /
                                                 (op.dmgFromPer ?? 1),
                                             ) * op.dmg
-                                          : op.scaleBy?.kind ===
-                                              "stageTagDistinct"
-                                            ? op.dmg *
-                                              distinctHolomenNameCount(
-                                                s,
-                                                allStacks(p)
-                                                  .filter(({ stack }) =>
-                                                    topCard(
-                                                      s,
-                                                      stack,
-                                                    ).tags.includes(
-                                                      (
-                                                        op.scaleBy as {
-                                                          kind: "stageTagDistinct";
-                                                          tag: string;
-                                                        }
-                                                      ).tag,
-                                                    ),
-                                                  )
-                                                  .map(({ stack }) => stack),
-                                              )
-                                            : op.scaleBy?.kind === "stageTag"
-                                              ? op.dmg *
-                                                allStacks(p).filter(
-                                                  ({ stack }) => {
-                                                    const sb = op.scaleBy as {
-                                                      kind: "stageTag";
-                                                      tag: string;
-                                                      bloomLevel?:
-                                                        | "Debut"
-                                                        | "1st"
-                                                        | "2nd"
-                                                        | "Spot";
-                                                    };
-                                                    const c = topCard(s, stack);
-                                                    return (
-                                                      c.tags.includes(sb.tag) &&
-                                                      (!sb.bloomLevel ||
-                                                        stackBloomLevels(
-                                                          s,
-                                                          stack,
-                                                        ).includes(
-                                                          sb.bloomLevel,
-                                                        ))
-                                                    );
-                                                  },
-                                                ).length
-                                              : op.scaleBy?.kind === "backTag"
-                                                ? op.dmg *
-                                                  p.back.filter((stack) =>
-                                                    topCard(
-                                                      s,
-                                                      stack,
-                                                    ).tags.includes(
-                                                      (
-                                                        op.scaleBy as {
-                                                          kind: "backTag";
-                                                          tag: string;
-                                                        }
-                                                      ).tag,
-                                                    ),
-                                                  ).length
-                                                : op.scaleBy?.kind ===
-                                                    "backTagDistinct"
-                                                  ? op.dmg *
-                                                    distinctHolomenNameCount(
-                                                      s,
-                                                      p.back.filter((stack) =>
-                                                        topCard(
-                                                          s,
-                                                          stack,
-                                                        ).tags.includes(
-                                                          (
-                                                            op.scaleBy as {
-                                                              kind: "backTagDistinct";
-                                                              tag: string;
-                                                            }
-                                                          ).tag,
-                                                        ),
-                                                      ),
-                                                    )
-                                                  : op.scaleBy?.kind ===
-                                                      "milled"
-                                                    ? op.dmg *
-                                                      (ctx.milled ?? []).length
-                                                    : op.scaleBy?.kind ===
-                                                        "diceRolls"
-                                                      ? op.dmg *
-                                                        Object.values(
-                                                          s.diceRollsThisTurn[
-                                                            ctx.player
-                                                          ],
-                                                        ).reduce(
-                                                          (a, b) => a + b,
-                                                          0,
-                                                        )
-                                                      : op.scaleBy?.kind ===
-                                                          "archiveFilter"
-                                                        ? op.dmg *
-                                                          p.archive.filter(
-                                                            (u) =>
-                                                              (
-                                                                op.scaleBy as {
-                                                                  kind: "archiveFilter";
-                                                                  filters: CardFilter[];
-                                                                }
-                                                              ).filters.some(
-                                                                (f) =>
-                                                                  cardMatchesFilter(
-                                                                    s,
-                                                                    ctx.player,
-                                                                    u,
-                                                                    f,
-                                                                  ),
-                                                              ),
-                                                          ).length
-                                                        : op.scaleBy?.kind ===
-                                                            "centerNameStacked"
-                                                          ? op.dmg *
-                                                            (p.center &&
-                                                            (
-                                                              op.scaleBy as {
-                                                                kind: "centerNameStacked";
-                                                                names: string[];
-                                                              }
-                                                            ).names.includes(
-                                                              topCard(
-                                                                s,
-                                                                p.center,
-                                                              ).name,
-                                                            )
-                                                              ? p.center.cards
-                                                                  .length - 1
-                                                              : 0)
-                                                          : op.dmg,
+                                          : op.dmg,
                           noLife: op.noLife,
                           includeOppCenter: op.includeOppCenter,
                         } as const)
@@ -6106,7 +6596,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                 ? "chooseOpp"
                 : "chooseOwn";
         // 「ホロメンを選ぶ→選んだホロメンを回復」は、回復できる=HPが減っている
-        // ホロメンしか選べない (Q285)。次opがheal(bound)なら候補をダメージ済みに絞る。
+        // ホロメンしか選べない (Q285 / Q638)。次opがheal(bound)なら候補をダメージ済みに絞る。
         // (プレイ可否 supportOpsCanChangeState と同じ規則を、実際の選択にも適用する)
         const nextOp = ctx.rest[0];
         const needsDamagedTarget =
@@ -6237,10 +6727,22 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           ctx.boundStackId,
         );
         if (candidates.length === 0) {
-          log(s, ctx.player, `${ctx.label}: Bloomできる組み合わせがありません`);
+          if (op.source === "hand" && op.optional)
+            logPrivate(
+              s,
+              ctx.player,
+              `${ctx.label}: Bloomできる組み合わせがありません`,
+              EFFECT_DECLINED_TEXT,
+            );
+          else
+            log(
+              s,
+              ctx.player,
+              `${ctx.label}: Bloomできる組み合わせがありません`,
+            );
           break;
         }
-        if (op.optional) {
+        if (op.optional && canDeclineSupportEffect(s, ctx)) {
           pushPrompt(s, {
             type: "effectConfirm",
             player: ctx.player,
@@ -6314,7 +6816,8 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
               cardMatchesFilter(s, ctx.player, u, op.cardFilter)) &&
             canBloomOnto(s, u, bound.stack, opts).ok,
         );
-        if (pool.length === 0) {
+        const inspectDeck = op.source === "deck" && p.deck.length > 0;
+        if (pool.length === 0 && !inspectDeck) {
           log(s, ctx.player, `${ctx.label}: Bloomできるホロメンがありません`);
           break;
         }
@@ -6322,10 +6825,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           type: "effectPickCard",
           player: ctx.player,
           uids: pool,
+          deckPreview: inspectDeck
+            ? deckSearchPreview(s, p.deck, pool)
+            : undefined,
           // 10.7.2.3.5: 未公開のデッキからは、同名・レベル・HP等の条件を
           // 満たすカードがあっても選ばず、後続の効果へ進める。
-          pickMin: op.source === "deck" ? 0 : 1,
-          pickMax: 1,
+          pickMin: inspectDeck ? 0 : 1,
+          pickMax: Math.min(1, pool.length),
           dest: "bloom",
           restTo: "none",
           from:
@@ -6379,7 +6885,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       }
       case "drawUntil": {
         let n = 0;
-        while (p.hand.length < op.n && p.deck.length > 0) {
+        const limit =
+          op.n === "stageYell" ? stageYellCount(s, ctx.player) : op.n;
+        while (p.hand.length < limit && p.deck.length > 0) {
           p.hand.push(p.deck.shift()!);
           n++;
         }
@@ -6387,7 +6895,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           logDraw(
             s,
             ctx.player,
-            `${ctx.label}: 手札が${op.n}枚になるまで${n}枚引きました`,
+            `${ctx.label}: 手札が${limit}枚になるまで${n}枚引きました`,
             n,
           );
         break;
@@ -6403,6 +6911,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           0,
         );
         const cap = op.cap ?? Infinity;
+        if (p.hand.length >= target || cap <= 0) break;
         let n = 0;
         while (p.hand.length < target && p.deck.length > 0 && n < cap) {
           p.hand.push(p.deck.shift()!);
@@ -6432,15 +6941,51 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         break;
       }
       case "millCheer": {
-        if (op.max && Math.min(op.max, p.cheerDeck.length) > op.n) {
-          ctx.rest.unshift(
-            millCountChoice(op, Math.min(op.max, p.cheerDeck.length)),
-          );
+        const substitutes = millCheerReplacementUids(s, ctx, op);
+        const capacity = p.cheerDeck.length + substitutes.length;
+        if (op.requireFullPayment && capacity < op.n) {
+          log(s, ctx.player, `${ctx.label}: アーカイブするエールが足りません`);
+          abortEffectRest(ctx);
           break;
+        }
+        if (op.max && Math.min(op.max, capacity) > op.n) {
+          ctx.rest.unshift(millCountChoice(op, Math.min(op.max, capacity)));
+          break;
+        }
+        const substitute = op.n > 0 ? substitutes[0] : undefined;
+        if (substitute !== undefined) {
+          const sourceStackId = ctx.sourceStackId!;
+          const next = {
+            ...op,
+            subSkipUids: [...(op.subSkipUids ?? []), substitute],
+          };
+          pushPrompt(s, {
+            type: "effectConfirm",
+            player: ctx.player,
+            label: `「${cardOf(s, substitute).name}」をアーカイブしてエール1枚分のコストにしますか？`,
+            thenOps: [
+              {
+                t: "setSource",
+                stackId: sourceStackId,
+                supportUid: substitute,
+              },
+              { t: "archiveSelfSupport" },
+              {
+                t: "setSource",
+                stackId: sourceStackId,
+                supportUid: ctx.sourceSupportUid,
+                grantedSupportAbility: ctx.grantedSupportAbility,
+              },
+              { ...next, n: op.n - 1 },
+            ],
+            elseOps: [next],
+            ctx,
+          });
+          return;
         }
         const n = Math.min(op.n, p.cheerDeck.length);
         const milled = p.cheerDeck.splice(0, n);
-        p.archive.push(...milled);
+        putInArchive(s, p, milled);
         ctx.milled = milled;
         log(
           s,
@@ -6488,6 +7033,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           if (c.cardType === "yell") colors.add((c as YellCard).color);
         }
         const total = Math.floor(colors.size / op.per) * op.draw;
+        if (total === 0) break;
         let drawn = 0;
         for (let i = 0; i < total && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -6697,16 +7243,15 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           });
           return;
         }
-        holder.stack.supports = holder.stack.supports.filter((u) => u !== uid);
         const preview: Extract<Prompt, { type: "effectAttach" }> = {
           type: "effectAttach",
           player: ctx.player,
           uid,
+          supportOriginStackId: holder.stack.id,
           targetFilter: op.targetFilter,
           ctx,
         };
         if (!hasAttachTarget(s, preview)) {
-          holder.stack.supports.push(uid);
           log(s, ctx.player, `${ctx.label}: 付け替え先がありません`);
           break;
         }
@@ -6716,7 +7261,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "repeatArtCheck": {
         const sourceStackId = ctx.artSourceStackId ?? ctx.sourceStackId;
         const src = sourceStackId ? findStackById(s, sourceStackId) : null;
-        if (!src || ctx.artIndex === undefined) break;
+        if (!src || !ctx.artRef) break;
 
         // 「同じホロメンに」と明記されたアーツ自身の繰り返しを先に消費する。
         if ((ctx.repeatSameTargetPending ?? 0) > 0) {
@@ -6747,23 +7292,41 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           (m) =>
             m.stackId === src.stack.id &&
             (m.repeatArt ?? 0) > 0 &&
-            (m.expiresTurn ?? s.turn) >= s.turn,
+            turnEffectActive(s, m),
         );
         if (!tm) {
+          const different = ctx.repeatDifferent;
+          ctx.repeatDifferent = undefined;
           const oshi = cardOf(s, p.oshiUid) as OshiCard,
             key = `stageOshi:${ctx.player}:魔弾の射手`;
           if (
-            oshi.stageOshiSkill?.name !== "魔弾の射手" ||
-            src.pos !== "center" ||
+            (!different &&
+              (oshi.stageOshiSkill?.name !== "魔弾の射手" ||
+                src.pos !== "center" ||
+                src.stack.resting ||
+                !stackNames(s, src.stack).includes("常闇トワ") ||
+                (s.usedTriggersThisTurn[key] ?? 0) >= 1)) ||
             src.stack.resting ||
-            !stackNames(s, src.stack).includes("常闇トワ") ||
-            (s.usedTriggersThisTurn[key] ?? 0) >= 1
+            typeof src.pos !== "string"
           )
             break;
           const choices = availableArtRefs(s, src.stack).filter(
             (ref) =>
               ref.art.name !== ctx.artName &&
-              canPayArtCost(s, src.stack, ref.art.cost, ref.art.description) &&
+              canPayArtCost(
+                s,
+                src.stack,
+                ref.art.cost,
+                ref.art.description,
+                ref.art.name,
+              ) &&
+              !artGateError(
+                s,
+                ctx.player,
+                src.stack,
+                src.pos === "collab" ? "collab" : "center",
+                ref.art,
+              ) &&
               legalArtTargets(s, ctx.player, src.stack, ref.art).length > 0,
           );
           let next: Op[] = [];
@@ -6773,7 +7336,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                 t: "chooseOps",
                 label: `異なるアーツ「${ref.art.name}」をもう1回使いますか？`,
                 thenOps: [
-                  { t: "markTriggerUsed", key },
+                  ...(different
+                    ? []
+                    : [{ t: "markTriggerUsed" as const, key }]),
                   {
                     t: "repeatDifferentArtNow",
                     cardId: ref.cardId,
@@ -6793,6 +7358,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             player: ctx.player,
             label: "同じアーツをもう1回使いますか？",
             thenOps: [{ t: "repeatArtNow" }],
+            elseOps: [{ t: "repeatArtCheck" }],
             ctx,
           });
           return;
@@ -6812,7 +7378,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
 
         const sourceStackId = ctx.artSourceStackId ?? ctx.sourceStackId;
         const src = sourceStackId ? findStackById(s, sourceStackId) : null;
-        if (!src || ctx.artIndex === undefined) {
+        if (!src || !ctx.artRef) {
           log(
             s,
             ctx.player,
@@ -6820,7 +7386,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           );
           break;
         }
-        const art = artFromContext(s, ctx, src.stack);
+        const art = artFromContext(ctx);
         if (!art) {
           log(
             s,
@@ -6832,12 +7398,23 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
 
         // 再使用も新しいアーツのプレイ。直前の被弾時能力などで
         // エールが失われた場合は、対象を選ぶ前に現在のコストを再確認する。
-        if (!canPayArtCost(s, src.stack, art.cost, art.description)) {
+        if (!canPayArtCost(s, src.stack, art.cost, art.description, art.name)) {
           log(
             s,
             ctx.player,
             `${ctx.label}: 必要なエールが足りないため、もう1回使えません`,
           );
+          break;
+        }
+        const gateError = artGateError(
+          s,
+          ctx.player,
+          src.stack,
+          src.pos === "collab" ? "collab" : "center",
+          art,
+        );
+        if (gateError) {
+          log(s, ctx.player, `${ctx.label}: ${gateError}`);
           break;
         }
 
@@ -6922,7 +7499,6 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       }
       case "repeatDifferentArtNow": {
         ctx.artRef = { cardId: op.cardId, index: op.index };
-        ctx.artIndex = op.index;
         ctx.rest.unshift({ t: "repeatArtNow" });
         break;
       }
@@ -6964,6 +7540,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           pickMax: Math.min(op.n, eligible.length),
           dest: op.top ? "deckTop" : "deckBottom",
           revealSelection: op.reveal,
+          orderMatters: true,
           orderLabel: "デッキに置く順に選んでください",
           restTo: "none",
           from: "hand",
@@ -7007,7 +7584,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           const raw = Math.floor(gameRandom() * 6) + 1;
           const history = s.diceRollsThisTurn[player];
           history["(サポート)"] = (history["(サポート)"] ?? 0) + 1;
-          const mod = diceModifiersFor(s, player, 1, "(サポート)", false)[0];
+          const mod = diceModifiersFor(s, player, 1, ["(サポート)"], false)[0];
           if (mod?.once) s.diceMods = s.diceMods.filter((dm) => dm !== mod);
           return {
             raw,
@@ -7077,18 +7654,20 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const owner = s.players[entry.player];
         const cards = [...entry.stack.cards];
         // 付属エールの退場時アーカイブは11.4.1のルール処理。能力によるアーカイブではない。
-        const yellAbilities =
-          entry.stack.yells.length > 0
-            ? collectYellArchivedTriggerAbilities(s, entry.player)
-            : [];
         const returnedAbilities = collectReturnedToDeckAbilities(
           s,
           entry.player,
           entry.stack,
+          ctx.player === entry.player,
         );
         const targetName = positionedHolomenName(s, entry.pos, entry.stack);
         removeStack(s, owner, entry.pos);
-        owner.archive.push(...entry.stack.yells, ...entry.stack.supports);
+        if (allStacks(owner).length === 0) ctx.stageEmptied = true;
+        const yellAbilities =
+          entry.stack.yells.length > 0
+            ? collectYellArchivedTriggerAbilities(s, entry.player)
+            : [];
+        putInArchive(s, owner, [...entry.stack.yells, ...entry.stack.supports]);
         if (entry.stack.yells.length > 0)
           s.stageYellArchivedThisTurn[entry.player] = true;
         s.turnModifiers = s.turnModifiers.filter(
@@ -7150,15 +7729,6 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             continue;
           }
           if (typeof e.pos === "string") {
-            if (owner.back.length >= 5) {
-              e.stack.resting = true;
-              log(
-                s,
-                ctx.player,
-                `${ctx.label}: バックが満杯のため${sourceName}はその場でお休みしました`,
-              );
-              continue;
-            }
             removeStack(s, owner, e.pos);
             owner.back.push(e.stack);
           }
@@ -7198,10 +7768,6 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const owner = s.players[e.player];
         if (hasNoSwitch(s, e.stack)) {
           log(s, ctx.player, `${ctx.label}: 効果により移動できません`);
-          break;
-        }
-        if (owner.back.length >= 5) {
-          log(s, ctx.player, `${ctx.label}: バックが満杯のため移動できません`);
           break;
         }
         if (op.optional) {
@@ -7329,7 +7895,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           p.resolvingSupports = p.resolvingSupports.filter(
             (uid) => uid !== op.uid,
           );
-          p.archive.push(op.uid);
+          putInArchive(s, p, [op.uid]);
         }
         break;
       }
@@ -7428,9 +7994,6 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             alt: colors.map((color) => ({ color, kind: "yell" as const })),
           };
         }
-        const matches = p.cheerDeck.filter((u) =>
-          cardMatchesFilter(s, ctx.player, u, filter),
-        );
         // 色などに合う候補の有無を、非公開のエールデッキ外へ伝えない。
         if (p.cheerDeck.length === 0) {
           log(
@@ -7446,24 +8009,28 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         }
         // エールデッキにはエールだけがある。色などの条件がなければ、
         // 送り先が存在する限り指定枚数（範囲指定なら下限）を選ぶ。
-        const sendable = matches.filter(
-          (yellUid) =>
-            cheerAssignCapacity(s, {
-              type: "cheerAssign",
-              player: ctx.player,
-              yellUid,
-              reason: "effect",
-              ctx,
-              filter: op.targetFilter,
-            }) > 0,
-        ).length;
+        const hasRecipient =
+          cheerAssignCapacity(s, {
+            type: "cheerAssign",
+            player: ctx.player,
+            yellUid: p.cheerDeck[0],
+            reason: "effect",
+            ctx,
+            filter: op.targetFilter,
+          }) > 0;
+        const matches = hasRecipient
+          ? p.cheerDeck.filter((uid) =>
+              cardMatchesFilter(s, ctx.player, uid, filter),
+            )
+          : [];
         pushPrompt(s, {
           type: "effectPickCard",
           player: ctx.player,
           uids: matches,
+          deckPreview: deckSearchPreview(s, p.cheerDeck, matches),
           pickMin: hiddenPickNeedsCardInfo(filter, "cheer")
             ? 0
-            : Math.min(op.min ?? op.n, sendable),
+            : Math.min(op.min ?? op.n, matches.length),
           pickMax: Math.min(op.n, matches.length),
           dest: "cheerAssign",
           restTo: "none",
@@ -7476,10 +8043,17 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         return;
       }
       case "moveArchive": {
+        let capacity = Number.POSITIVE_INFINITY;
         // 登場に失敗した場合、後続の「そのホロメン」が以前の対象を参照しない。
         if (op.dest === "stage") {
           ctx.boundStackId = undefined;
           ctx.boundStackIds = [];
+          ctx.pickedCards = [];
+          capacity = remainingStageSlots(p);
+          if (capacity === 0) {
+            log(s, ctx.player, `${ctx.label}: ステージが満杯です`);
+            break;
+          }
         }
         // 「付けたなら」は、以前の付与ではなくこのOpの実際の成功枚数を参照する。
         if (op.dest === "attach") ctx.lastAttachedCount = 0;
@@ -7502,7 +8076,16 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             names: stackNames(s, attached.stack),
           };
         }
-        const matches = p.archive.filter((u) =>
+        let attachTf: TargetFilter | undefined;
+        if (op.dest === "attach") {
+          if (op.attachTargetFilter) attachTf = op.attachTargetFilter;
+          else if (op.attachTargetNames)
+            attachTf = { names: op.attachTargetNames };
+          else if (op.attachToSelf) attachTf = { sourceOnly: true };
+          if (op.attachExcludeSource)
+            attachTf = { ...(attachTf ?? {}), excludeSource: true };
+        }
+        let matches = p.archive.filter((u) =>
           cardMatchesFilter(s, ctx.player, u, archiveFilter),
         );
         if (matches.length === 0) {
@@ -7513,9 +8096,37 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           );
           break;
         }
+        // 1.3.2 / 5.17.3.4.1 / 10.7.2.3.1: 公開領域アーカイブからの付与で
+        // 実際に付けられるカードがあるなら、付けられないカードを選んで回避できない。
+        // 付けられるカードが1枚もない場合は、5.17.3.4 に従い元の領域へ残る経路を保つ。
+        if (op.dest === "attach") {
+          const excludeStackId =
+            attachTf?.excludeSource && ctx.sourceStackId !== undefined
+              ? ctx.sourceStackId
+              : undefined;
+          const attachable = matches.filter((u) => {
+            const c = cardOf(s, u);
+            return (
+              c.cardType === "support" &&
+              hasAttachTarget(s, {
+                type: "effectAttach",
+                player: ctx.player,
+                uid: u,
+                source: { player: ctx.player, zone: "archive" },
+                sameTarget: op.attachSameTarget,
+                targetNames: attachTf?.names,
+                targetFilter: attachTf,
+                excludeStackId,
+                ctx,
+              })
+            );
+          });
+          if (attachable.length > 0) matches = attachable;
+        }
         // 指定枚数に足りなくても「できる限り」戻す (公式Q88/Q461)。
         // 任意効果の下限は、アーカイブにある枚数で頭打ちにする。
-        const archiveRequired = Math.min(op.min, matches.length);
+        const available = Math.min(capacity, matches.length);
+        const archiveRequired = Math.min(op.min, available);
         // 「アーカイブしたカードper枚につきn枚」の動的枚数
         if (op.maxPerMilled) {
           const dyn =
@@ -7529,7 +8140,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             );
             break;
           }
-          const pick = Math.min(dyn, matches.length);
+          const pick = Math.min(dyn, available);
           pushPrompt(s, {
             type: "effectPickCard",
             player: ctx.player,
@@ -7549,37 +8160,26 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           });
           return;
         }
-        {
-          let attachTf: TargetFilter | undefined;
-          if (op.dest === "attach") {
-            if (op.attachTargetFilter) attachTf = op.attachTargetFilter;
-            else if (op.attachTargetNames)
-              attachTf = { names: op.attachTargetNames };
-            else if (op.attachToSelf) attachTf = { sourceOnly: true };
-            if (op.attachExcludeSource)
-              attachTf = { ...(attachTf ?? {}), excludeSource: true };
-          }
-          pushPrompt(s, {
-            type: "effectPickCard",
-            player: ctx.player,
-            uids: matches,
-            pickMin: op.optional ? 0 : archiveRequired,
-            pickMax: Math.min(op.max, matches.length),
-            dest: op.dest,
-            restTo: "none",
-            from: "archive",
-            targetFilter: attachTf,
-            sameTarget: op.attachSameTarget,
-            pickFilter: archiveFilter,
-            orderMatters: op.orderMatters,
-            zeroOrMin:
-              op.optional && archiveRequired > 0 ? archiveRequired : undefined,
-            orderLabel: op.orderMatters
-              ? `${op.dest === "cheerDeck" ? "エールデッキ" : "デッキ"}へ置く順に選んでください`
-              : undefined,
-            ctx,
-          });
-        }
+        pushPrompt(s, {
+          type: "effectPickCard",
+          player: ctx.player,
+          uids: matches,
+          pickMin: op.optional ? 0 : archiveRequired,
+          pickMax: Math.min(op.max, available),
+          dest: op.dest,
+          restTo: "none",
+          from: "archive",
+          targetFilter: attachTf,
+          sameTarget: op.attachSameTarget,
+          pickFilter: archiveFilter,
+          orderMatters: op.orderMatters,
+          zeroOrMin:
+            op.optional && archiveRequired > 0 ? archiveRequired : undefined,
+          orderLabel: op.orderMatters
+            ? `${op.dest === "cheerDeck" ? "エールデッキ" : "デッキ"}へ置く順に選んでください`
+            : undefined,
+          ctx,
+        });
         return;
       }
       case "artPlus":
@@ -7592,11 +8192,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           : null;
         if (!src) break;
         let count = 0;
-        if (op.per === "selfYell") count = src.stack.yells.length;
+        if (op.per === "selfYell") count = yellUnits(s, src.stack);
         else if (op.per === "selfYellColor")
-          count = src.stack.yells.filter((u) =>
-            yellOnIs(s, src.stack, u, op.color!),
-          ).length;
+          count = yellUnits(
+            s,
+            src.stack,
+            src.stack.yells.filter((u) => yellOnIs(s, src.stack, u, op.color!)),
+          );
         else if (op.per === "attachedName")
           count = src.stack.supports.filter((u) =>
             cardHasName(s, u, op.names ?? []),
@@ -7641,7 +8243,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           count =
             p.center &&
             (op.names ?? []).some((n) => stackNames(s, p.center!).includes(n))
-              ? p.center.yells.length
+              ? yellUnits(s, p.center)
               : 0;
         else if (op.per === "downsPrevTurn")
           count = s.downsPrevTurn[ctx.player];
@@ -7653,10 +8255,11 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           count = (ctx.revealed ?? []).filter(
             (u) => cardOf(s, u).cardType === "holomen",
           ).length;
-        else if (op.per === "milled") count = (ctx.milled ?? []).length;
+        else if (op.per === "milled")
+          count = ctx.milledYellUnits ?? (ctx.milled ?? []).length;
         else if (op.per === "stageYell")
           count = allStacks(p).reduce(
-            (acc, { stack }) => acc + stack.yells.length,
+            (acc, { stack }) => acc + yellUnits(s, stack),
             0,
           );
         else if (op.per === "stageFan")
@@ -7700,7 +8303,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           count = 0;
           for (const pid of [0, 1] as PlayerId[])
             for (const { stack } of allStacks(s.players[pid]))
-              count += stack.yells.length;
+              count += yellUnits(s, stack);
         } else if (op.per === "bothArchiveYell") {
           count = 0;
           for (const pid of [0, 1] as PlayerId[])
@@ -7737,9 +8340,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         } else if (op.per === "stageYellDiff") {
           let mine = 0;
           let oppYell = 0;
-          for (const { stack } of allStacks(p)) mine += stack.yells.length;
+          for (const { stack } of allStacks(p)) mine += yellUnits(s, stack);
           for (const { stack } of allStacks(s.players[other(ctx.player)]))
-            oppYell += stack.yells.length;
+            oppYell += yellUnits(s, stack);
           count = Math.max(0, mine - oppYell);
         } else if (op.per === "usedLimited") {
           count = p.limitedUsedCount ?? (p.usedLimitedThisTurn ? 1 : 0);
@@ -7747,7 +8350,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           count = 0;
           for (const { stack } of allStacks(p))
             if (topCard(s, stack).tags.includes(op.tag ?? ""))
-              count += stack.yells.length;
+              count += yellUnits(s, stack);
         }
         if (op.perN && op.perN > 1) count = Math.floor(count / op.perN);
         if (op.max !== undefined) count = Math.min(count, op.max);
@@ -7856,17 +8459,17 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         let oddCount = 0;
         let latestDiceLogId: number | undefined;
         const freshDiceLogs: GameState["log"] = [];
-        const rollerName = fromSupport
-          ? "(サポート)"
+        const rollerNames = fromSupport
+          ? ["(サポート)"]
           : srcEntry
-            ? topCard(s, srcEntry.stack).name
-            : "(推し)";
+            ? stackNames(s, srcEntry.stack)
+            : ["(推し)"];
         // サイコロの目の修正 (「目の数すべてをXとして扱う/倍として扱う」)
         const diceMods = diceModifiersFor(
           s,
           ctx.player,
           rolls,
-          rollerName,
+          rollerNames,
           fromOshi,
         );
         // 振り直しの判断前に全回数を振り、効果の適用は最終結果が決まるまで待つ。
@@ -7882,7 +8485,12 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           const summaries = diceResultSummaries(op, results, p.life.length);
           if (!op.rollCounted) {
             const dr = s.diceRollsThisTurn[ctx.player];
-            dr[rollerName] = (dr[rollerName] ?? 0) + rolls;
+            // 追加名称を持つ発生源はカード番号で識別し、1回のロールを1回だけ記録する。
+            const source =
+              srcEntry && rollerNames.length > 1
+                ? topCard(s, srcEntry.stack).id
+                : rollerNames[0];
+            dr[source] = (dr[source] ?? 0) + rolls;
           }
           for (let r = 0; r < results.length; r++) {
             const roll = results[r];
@@ -7986,6 +8594,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                     t: "setSource",
                     stackId: srcEntry.stack.id,
                     supportUid: ctx.sourceSupportUid,
+                    grantedSupportAbility: ctx.grantedSupportAbility,
                   },
                   { t: "rerollDice" },
                 ],
@@ -8078,6 +8687,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                         t: "setSource",
                         stackId: srcEntry?.stack.id ?? 0,
                         supportUid: ctx.sourceSupportUid,
+                        grantedSupportAbility: ctx.grantedSupportAbility,
                       },
                       ...selectResult,
                     ],
@@ -8145,8 +8755,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           for (const [branchIndex, br] of op.branches.entries()) {
             if (br.cond === "eqBothLife") continue;
             if (typeof br.cond === "object" && "perValue" in br.cond) {
-              // 出た目に比例して効果を繰り返す
               const times = Math.floor(roll / br.cond.perValue);
+              if (times === 0) continue;
+              const effect = scaledDiceEffect(br.ops, times);
+              if (effect) {
+                matched.push(effect);
+                continue;
+              }
               for (let i = 0; i < times; i++)
                 matched.push(...(structuredClone(br.ops) as Op[]));
               continue;
@@ -8174,6 +8789,19 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
                 ...structuredClone(branchOp),
                 n: branchOp.n * count,
               });
+            else if (branchOp.t === "artPlus")
+              matched.push({
+                ...structuredClone(branchOp),
+                value: branchOp.value * count,
+              });
+            else if (
+              branchOp.t === "turnArtPlus" &&
+              branchOp.target === "bound"
+            )
+              matched.push({
+                ...structuredClone(branchOp),
+                value: branchOp.value * count,
+              });
             else
               for (let i = 0; i < count; i++)
                 matched.push(structuredClone(branchOp));
@@ -8198,6 +8826,8 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           );
         }
         // 集計分岐: 「奇数がX回以上出たなら」
+        if (op.sumAtLeast && rollSum >= op.sumAtLeast.n)
+          matched.push(...structuredClone(op.sumAtLeast.ops));
         if (op.aggOdd) {
           if (oddCount >= op.aggOdd.atLeast) {
             log(
@@ -8286,7 +8916,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         }
         // 「戻したホロメンと同じカード名」: 直前に戻したカード名で実行時に解決
         if (searchFilter.sameNameAsReturned) {
-          const names = (ctx.pickedCards ?? []).map((u) => cardOf(s, u).name);
+          const names = (ctx.pickedCards ?? []).flatMap((u) =>
+            cardNames(cardOf(s, u)),
+          );
           if (names.length === 0) {
             log(
               s,
@@ -8317,9 +8949,6 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           p.deck = shuffle(p.deck);
           log(s, ctx.player, "デッキをシャッフルしました");
         };
-        const matches = p.deck.filter((u) =>
-          cardMatchesFilter(s, ctx.player, u, searchFilter),
-        );
         // 候補数は非公開情報。候補0でも、選ばず終える場合と同じ入力を経由する。
         // 公開されているデッキ枚数が0の場合だけ、検索を即座に終えてよい。
         if (p.deck.length === 0) {
@@ -8333,16 +8962,21 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         }
         const stageCapacity =
           op.dest === "stage"
-            ? Math.max(0, Math.min(6 - stageCount(p), 5 - p.back.length))
+            ? remainingStageSlots(p)
             : Number.POSITIVE_INFINITY;
-        if (stageCapacity === 0) {
+        // Q492: ステージが満杯の場合も、検索したデッキを確認してから進む。
+        if (stageCapacity === 0)
           log(s, ctx.player, `${ctx.label}: ステージが満杯です`);
-          shuffleAfterSearch();
-          break;
-        }
+        const matches =
+          stageCapacity === 0
+            ? []
+            : p.deck.filter((uid) =>
+                cardMatchesFilter(s, ctx.player, uid, searchFilter),
+              );
         // 空でない非公開デッキの検索は、0枚を選んでも後続のシャッフルまで行う。
         // 先に状態を変えたサポートの後続対象を、効果なしだけを理由に除外しない。
         if (
+          stageCapacity > 0 &&
           ctx.sourceCardUid &&
           cardOf(s, ctx.sourceCardUid).cardType === "support"
         )
@@ -8358,6 +8992,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           type: "effectPickCard",
           player: ctx.player,
           uids: matches,
+          deckPreview: deckSearchPreview(s, p.deck, matches),
           pickMax: Math.min(op.nMax, matches.length, stageCapacity),
           // Q265: カードの条件がない検索では、非公開領域でも指定枚数を選ぶ。
           pickMin: hiddenPickNeedsCardInfo(searchFilter, "deck")
@@ -8463,9 +9098,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             : canSkipPick
               ? 0
               : op.pickAllMatching
-                ? pickable.length
+                ? sendable
                 : Math.min(op.pickMin ?? 0, sendable),
-          pickMax: Math.min(op.pickMax, pickable.length),
+          pickMax: Math.min(op.pickMax, sendable),
           pickFilter: op.pickFilter,
           pickGroups: op.pickGroups,
           dest: op.pickDest,
@@ -8528,13 +9163,30 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         )
           return;
         ctx.milled = [...p.hand];
-        p.archive.push(...p.hand);
+        putInArchive(s, p, p.hand);
         p.hand = [];
         log(
           s,
           ctx.player,
           `${ctx.label}: 手札${n}枚すべてをアーカイブしました`,
         );
+        if (n > 0 && !isSupportAbilitySource(s, ctx)) {
+          const source = ctx.sourceStackId
+            ? findStackById(s, ctx.sourceStackId)
+            : null;
+          if (source?.player === ctx.player) {
+            const abilities = collectTriggerAbilities(s, source, [
+              "handArchived",
+            ]);
+            if (abilities.length > 0)
+              ctx.rest.unshift({
+                t: "runTriggerAbilities",
+                player: ctx.player,
+                abilities,
+                defer: true,
+              });
+          }
+        }
         break;
       }
       case "handArchiveHolomenToDeckShuffle": {
@@ -8579,8 +9231,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         let yells = 0;
         for (const pid of [0, 1] as PlayerId[])
           for (const { stack } of allStacks(s.players[pid]))
-            yells += stack.yells.length;
+            yells += yellUnits(s, stack);
         const total = Math.floor(yells / op.per) * op.draw;
+        if (total === 0) break;
         let drawn = 0;
         for (let i = 0; i < total && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -8598,6 +9251,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const oppCenter = s.players[other(ctx.player)].center;
         const baton = oppCenter ? batonCostOf(s, oppCenter) : 0;
         const total = Math.floor(baton / op.per) * op.draw;
+        if (total === 0) break;
         let drawn = 0;
         for (let i = 0; i < total && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -8644,6 +9298,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           ({ stack }) => hasDiffColorFromOwnerOshi(s, stack),
         ).length;
         const total = Math.floor(cnt / op.per) * op.draw;
+        if (total === 0) break;
         let drawn = 0;
         for (let i = 0; i < total && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -8660,6 +9315,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "drawPerHandReturned": {
         const returned = (ctx.returnedBoth ?? [0, 0])[ctx.player];
         const total = Math.floor(returned / op.per) * op.draw;
+        if (total === 0) break;
         let drawn = 0;
         for (let i = 0; i < total && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -8705,6 +9361,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "bothDrawPerReturned": {
         const counts = ctx.returnedBoth ?? [0, 0];
         for (const pid of [0, 1] as PlayerId[]) {
+          if (counts[pid] === 0) continue; // Q90: 手札を戻した側だけが引く。
           const pp = s.players[pid];
           const total = Math.floor(counts[pid] / op.per) * op.draw;
           let drawn = 0;
@@ -8723,6 +9380,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       }
       case "drawPerMilled": {
         const count = Math.floor((ctx.milled ?? []).length / op.per) * op.draw;
+        if (count === 0) break;
         let drawn = 0;
         for (let i = 0; i < count && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -8744,6 +9402,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           ? src.stack.supports.filter((u) => cardHasName(s, u, op.names)).length
           : 0;
         const count = Math.floor(attached / op.per) * op.draw;
+        if (count === 0) break;
         let drawn = 0;
         for (let i = 0; i < count && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -9023,6 +9682,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         break;
       }
       case "checkRuleTiming": {
+        resolveArchiveGifts(s);
+        // 被弾前能力などの明示的な境界でも、置換中の元の能力はまだ未完了。
+        if (hasPendingDamage(ctx)) break;
         const pending = [
           ...(ctx.pendingTriggers ?? []),
           ...takeScheduledTriggerGroups(ctx),
@@ -9049,6 +9711,17 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       }
       case "beginEndStep": {
         beginEndStep(s, ctx);
+        break;
+      }
+      case "beginTurnEnd": {
+        ctx.rest.unshift(
+          { t: "checkRuleTiming" },
+          {
+            t: "runTriggerAbilities",
+            player: s.turnPlayer,
+            abilities: collectTurnEndAbilities(s, s.turnPlayer),
+          },
+        );
         break;
       }
       case "offerReactiveSkill": {
@@ -9085,7 +9758,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           entry.stack.supports = entry.stack.supports.filter(
             (uid) => !invalid.includes(uid),
           );
-          s.players[entry.player].archive.push(...invalid);
+          putInArchive(s, s.players[entry.player], invalid);
           log(
             s,
             entry.player,
@@ -9246,13 +9919,30 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "finishSpecialDamageBatch": {
         const hits = ctx.specialDamageBatch ?? [];
         ctx.specialDamageBatch = undefined;
+        const blockedIndices = new Set<number>();
         // 全対象のHPを同時に変動させてからダウン判定・誘発能力へ進む。
-        for (const hit of hits) {
+        for (let i = 0; i < hits.length; i++) {
+          const hit = hits[i];
           const target = findStackById(s, hit.targetStackId);
           if (!target) continue;
           // 後の対象の確認で全員防護を使った場合も、まだ未適用の同時ダメージへ反映する。
           // 防御確認の順番で「全員」の適用範囲を変えない (5.22.4)。
-          if (isSpecialImmune(s, target, ctx.player)) hit.damage = 0;
+          if (isSpecialImmune(s, target, ctx.player)) {
+            hit.damage = 0;
+            blockedIndices.add(i);
+            log(
+              s,
+              ctx.player,
+              `${posLabel(target.pos)}の${topCard(s, target.stack).name}は特殊ダメージを受けません`,
+              {
+                kind: "special",
+                sourceStackId: ctx.sourceStackId,
+                targetStackId: target.stack.id,
+                blocked: true,
+              },
+            );
+            continue;
+          }
           target.stack.damage += hit.damage;
         }
         // Q752: 「相手のホロメン1人に」は、同時に実ダメージが通った人数で判定する。
@@ -9268,7 +9958,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             .map((hit) => hit.targetStackId),
         ).size;
         // 全対象の被ダメージ時能力を、最初のダウンで発生源が消える前に収集する。
-        for (const hit of hits) {
+        for (let i = 0; i < hits.length; i++) {
+          if (blockedIndices.has(i)) continue;
+          const hit = hits[i];
           const target = findStackById(s, hit.targetStackId);
           if (target)
             recordSpecialDamage(
@@ -9338,6 +10030,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           dest: "hand",
           restTo: "none",
           from: "deck",
+          revealAll: !ctx.revealedOwnerOnly,
           ctx,
         });
         return;
@@ -9436,13 +10129,21 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           );
           break;
         }
+        if (hasNoSwitch(s, collab)) {
+          log(s, ctx.player, `${ctx.label}: 効果により交代できません`);
+          break;
+        }
         const backs = p.back
           .map((stack, i) => ({
             player: ctx.player,
             pos: { back: i } as StagePosition,
             stack,
           }))
-          .filter((e) => stackMatchesFilter(s, e.stack, op.backFilter));
+          .filter(
+            (e) =>
+              !hasNoSwitch(s, e.stack) &&
+              stackMatchesFilter(s, e.stack, op.backFilter),
+          );
         if (backs.length === 0) {
           log(
             s,
@@ -9461,6 +10162,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           target: "chooseOwnBack",
           count: 1,
           filter: op.backFilter,
+          eligibleStackIds: backs.map(({ stack }) => stack.id),
           apply: { t: "swapCollab" },
           chosen: [],
           ctx,
@@ -9528,10 +10230,15 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const live = ctx.downedStackId
           ? findStackById(s, ctx.downedStackId)
           : null;
+        // 4.1.4: 先に全重なりが戻ると付属も場外の新しいカードになる。
+        // 待機能力の解決は続けるが、離れた保持者の履歴から再回収しない。
+        if (!live) {
+          log(s, ctx.player, `${ctx.label}: 手札に戻す対象がないため効果なし`);
+          break;
+        }
         const uids = (pool ?? []).filter((u) => {
-          const available = live
-            ? live.stack.cards.includes(u) || live.stack.supports.includes(u)
-            : p.archive.includes(u);
+          const available =
+            live.stack.cards.includes(u) || live.stack.supports.includes(u);
           if (!available) return false;
           if (op.what === "fan") {
             const c = cardOf(s, u);
@@ -9555,25 +10262,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         }
         const n = op.n === "all" ? uids.length : Math.min(op.n, uids.length);
         if (n >= uids.length) {
-          const yellAbilities =
-            live &&
-            live.stack.yells.length > 0 &&
-            live.stack.cards.every((u) => uids.includes(u))
-              ? collectYellArchivedTriggerAbilities(s, live.player)
-              : [];
-          if (live) rememberHolomen(s, live.player, live.pos, live.stack);
+          rememberHolomen(s, live.player, live.pos, live.stack);
           for (const u of uids) {
-            if (live) {
-              // まだ場にあるスタックから戻す場合は取り除いてから手札へ入れる
-              live.stack.cards = live.stack.cards.filter((x) => x !== u);
-              live.stack.supports = live.stack.supports.filter((x) => x !== u);
-            } else {
-              const i = p.archive.indexOf(u);
-              if (i >= 0) p.archive.splice(i, 1);
-            }
+            live.stack.cards = live.stack.cards.filter((x) => x !== u);
+            live.stack.supports = live.stack.supports.filter((x) => x !== u);
             p.hand.push(u);
           }
-          if (live) dropIfEmptyStack(s, live.stack.id, ctx, yellAbilities);
+          dropIfEmptyStack(s, live.stack.id, ctx);
           log(
             s,
             ctx.player,
@@ -9589,7 +10284,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           pickMax: n,
           dest: "hand",
           restTo: "none",
-          from: live ? "downed" : "archive",
+          from: "downed",
           ctx,
         });
         return;
@@ -9637,7 +10332,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const b = ctx.boundStackId ? findStackById(s, ctx.boundStackId) : null;
         if (!b) break;
         const counted = Math.min(
-          b.stack.yells.length,
+          yellUnits(s, b.stack),
           op.max ?? Number.POSITIVE_INFINITY,
         );
         const add = op.value * counted;
@@ -9666,13 +10361,23 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         });
         return;
       }
+      case "continueYellCost": {
+        const n = op.cost.n - (ctx.milledYellUnits ?? 1);
+        if (n > 0) ctx.rest.unshift({ ...op.cost, n });
+        break;
+      }
       case "archiveSelfYell": {
         const src = ctx.sourceStackId
           ? findStackById(s, ctx.sourceStackId)
           : null;
         if (!src) break;
         // 「アーカイブするエール1枚のかわりに、この付与サポートをアーカイブできる」肩代わり (SSRB/おかにゃん)
-        if (!op.all && op.n > 0) {
+        if (
+          !op.all &&
+          op.n > 0 &&
+          !ctx.originOshiSkill &&
+          !isSupportAbilitySource(s, ctx)
+        ) {
           const skip = op.subSkipUids ?? [];
           for (const uid of src.stack.supports) {
             if (skip.includes(uid)) continue;
@@ -9706,7 +10411,12 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
               thenOps: [
                 { t: "setSource", stackId: src.stack.id, supportUid: uid },
                 { t: "archiveSelfSupport" },
-                { t: "setSource", stackId: src.stack.id },
+                {
+                  t: "setSource",
+                  stackId: src.stack.id,
+                  supportUid: ctx.sourceSupportUid,
+                  grantedSupportAbility: ctx.grantedSupportAbility,
+                },
                 { ...op, n: op.n - 1, subSkipUids: [...skip] },
               ],
               elseOps: [{ ...op, subSkipUids: [...skip, uid] }],
@@ -9721,11 +10431,28 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           if (op.colors) return op.colors.some((c) => cols.includes(c));
           return !op.color || cols.includes(op.color);
         });
-        if (!op.all && matching.length < op.n) {
+        const units = yellUnits(s, src.stack, matching);
+        if (!op.all && units < op.n) {
           log(s, ctx.player, `${ctx.label}: アーカイブするエールが足りません`);
           // コスト不払い: 以降の効果は実行しない
           abortEffectRest(ctx);
           break;
+        }
+        if (!op.all && op.n > 1 && units > op.n && units > matching.length) {
+          // 混在時は1枚選ぶたびに残りの必要枚数を計算する。
+          ctx.rest.unshift({ t: "continueYellCost", cost: op });
+          pushPrompt(s, {
+            type: "effectPickCard",
+            player: ctx.player,
+            uids: matching,
+            pickMin: 1,
+            pickMax: 1,
+            dest: "archive",
+            restTo: "none",
+            from: "stageYells",
+            ctx,
+          });
+          return;
         }
         if (!op.all && op.n > 0 && matching.length > op.n) {
           pushPrompt(s, {
@@ -9742,6 +10469,8 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           return;
         }
         const pay = op.all ? matching : matching.slice(0, op.n);
+        ctx.milledYellUnits = yellUnits(s, src.stack, pay);
+        ctx.milled = [...pay];
         src.stack.yells = src.stack.yells.filter((u) => !pay.includes(u));
         p.archive.push(...pay);
         if (pay.length > 0) {
@@ -10026,32 +10755,17 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         }
         const cheerTargetPlayer =
           op.side === "opp" ? other(ctx.player) : undefined;
-        // 必須枚数をそのまま要求すると、強制選択のプロンプトが解決不能になる
-        // (どの組み合わせを選んでも resolveEffectPickCard が弾く) ので、
-        // 実際に送れる枚数まで下げる。送り先の「数」だけでなく perTargetMax
-        // による1体あたりの上限も見る。
-        // 例: 「バックのホロメンにエール2枚、ただし1人につき1枚まで」で
-        //     バックが1体しかいない場合、容量1 < 必要2 なので1枚を送る。
-        // 判定は解決時 (resolveEffectPickCard) の容量計算と同じ式にする。
-        // (選ぶエールによって送り先は変わらないので代表1枚で判定できる)
-        const cheerCapacity = cheerAssignCapacity(s, {
-          type: "cheerAssign",
-          player: ctx.player,
-          yellUid: uids[0],
-          reason: "effect",
-          filter: op.targetFilter,
-          targetPlayer: cheerTargetPlayer,
-          perTargetMax: op.perTargetMax,
-          sameTarget: op.sameTarget,
+        // Q461: 実際に付け替えられる組み合わせで、指定枚数まで送る。
+        const { uids: movableUids, max: movePickMax } = movableStageYells(
+          s,
           ctx,
-        });
-        if (cheerCapacity <= 0) {
+          op,
+          uids,
+        );
+        if (movableUids.length === 0) {
           log(s, ctx.player, `${ctx.label}: エールを付け替える先がありません`);
           break;
         }
-        // 指定枚数に足りなくても「できる限り」送る (公式Q461)。
-        // エールの数と送り先の容量で頭打ちにした枚数を、そのまま必要枚数にする。
-        const movePickMax = Math.min(op.max, uids.length, cheerCapacity);
         const moveRequired = Math.min(op.min, movePickMax);
         const threshold =
           op.optional &&
@@ -10075,10 +10789,11 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           log(s, ctx.player, `${ctx.label}: エールを付け替える先が足りません`);
           break;
         }
+        ctx.yellTransferPerformed = false;
         pushPrompt(s, {
           type: "effectPickCard",
           player: ctx.player,
-          uids,
+          uids: movableUids,
           pickMin: movePickMin,
           pickMax: movePickMax,
           dest: "cheerAssign",
@@ -10086,6 +10801,8 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           from: "stageYells",
           yellOwner,
           cheerTargetPlayer,
+          requireYellTransfer:
+            supportYellTransferRequired(s, ctx, op) || undefined,
           targetFilter: op.targetFilter,
           perTargetMax: op.perTargetMax,
           sameTarget: op.sameTarget,
@@ -10096,7 +10813,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           uidPickGroups: requireTransfer
             ? [
                 {
-                  uids: uids.filter((uid) => !bound!.yells.includes(uid)),
+                  uids: movableUids.filter(
+                    (uid) => !bound!.yells.includes(uid),
+                  ),
                   pickMin: 1,
                   pickMax: movePickMax,
                 },
@@ -10130,7 +10849,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           const src = ctx.sourceStackId
             ? findStackById(s, ctx.sourceStackId)
             : null;
-          const yellCount = src?.stack.yells.length ?? 0;
+          const yellCount = src ? yellUnits(s, src.stack) : 0;
           const total = op.n * yellCount;
           if (total <= 0) {
             log(
@@ -10162,7 +10881,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           log(s, ctx.player, `${ctx.label}: エールを送れるホロメンがいません`);
           break;
         }
-        if (op.optional) {
+        if (op.optional && canDeclineSupportEffect(s, ctx)) {
           pushPrompt(s, {
             type: "effectConfirm",
             player: ctx.player,
@@ -10452,7 +11171,9 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           count: min,
           countMax: max,
           eligible:
-            op.tag || op.holomenOnly || op.supportOnly ? eligible : undefined,
+            op.filter || op.tag || op.holomenOnly || op.supportOnly
+              ? eligible
+              : undefined,
           sameTag: op.sameTag,
           ctx,
         });
@@ -10538,22 +11259,20 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "forceOppCollab": {
         const oppId = other(ctx.player);
         const oppP = s.players[oppId];
-        if (oppP.collab || oppP.back.length === 0) {
+        const movable = oppP.back.filter((st) => !hasNoSwitch(s, st));
+        if (oppP.collab || movable.length === 0) {
           log(s, ctx.player, `${ctx.label}: 相手はコラボ移動できません`);
           break;
         }
-        if (oppP.back.length === 1) {
-          const st = oppP.back[0];
-          if (hasNoSwitch(s, st)) {
-            log(s, oppId, "効果によりコラボポジションへ移動できません");
-            break;
-          }
-          oppP.back.splice(0, 1);
+        if (movable.length === 1) {
+          const st = movable[0];
+          const backIdx = oppP.back.indexOf(st);
+          oppP.back.splice(backIdx, 1);
           oppP.collab = st;
           log(
             s,
             oppId,
-            `バック1の${topCard(s, st).name}をコラボポジションに移動しました (コラボとしては扱わない)`,
+            `バック${backIdx + 1}の${topCard(s, st).name}をコラボポジションに移動しました (コラボとしては扱わない)`,
           );
           ctx.rest.unshift({
             t: "emitTriggers",
@@ -10567,6 +11286,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           player: oppId,
           target: "chooseOwnBack",
           count: 1,
+          eligibleStackIds: movable.map((st) => st.id),
           apply: { t: "moveToCollab" },
           chosen: [],
           perspective: oppId,
@@ -10645,6 +11365,15 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             `${ctx.label}: 対象カードが足りずコストを支払えません`,
           );
           abortEffectRest(ctx);
+          break;
+        }
+        if (eligible.length === 0) {
+          ctx.milled = [];
+          log(
+            s,
+            ctx.player,
+            `${ctx.label}: アーカイブできる対象がありませんでした`,
+          );
           break;
         }
         pushPrompt(s, {
@@ -10738,6 +11467,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       case "drawPerPicked": {
         const count =
           Math.floor((ctx.pickedCards ?? []).length / op.per) * op.draw;
+        if (count === 0) break;
         let drawn = 0;
         for (let i = 0; i < count && p.deck.length > 0; i++) {
           p.hand.push(p.deck.shift()!);
@@ -10802,21 +11532,47 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
       }
       case "optionalCost": {
         if (!canPayOptionalCost(s, ctx, op.cost)) {
-          log(s, ctx.player, `${ctx.label}: 必要な枚数のコストを支払えません`);
+          const involvesPrivateHand = op.cost.some(
+            (c) =>
+              c.t === "archiveHand" ||
+              c.t === "handToDeckBottom" ||
+              c.t === "handToDeckBottomNamed" ||
+              c.t === "handRevealToDeckBottom",
+          );
+          if (involvesPrivateHand)
+            logPrivate(
+              s,
+              ctx.player,
+              `${ctx.label}: 必要な枚数のコストを支払えません`,
+              op.mandatory
+                ? "効果は適用されませんでした"
+                : EFFECT_DECLINED_TEXT,
+            );
+          else
+            log(
+              s,
+              ctx.player,
+              `${ctx.label}: 必要な枚数のコストを支払えません`,
+            );
+          break;
+        }
+        const thenOps = [
+          ...op.cost.map((cost) =>
+            cost.t === "archiveHand" || cost.t === "millCheer"
+              ? { ...cost, requireFullPayment: true }
+              : cost,
+          ),
+          ...op.then,
+        ];
+        if (op.mandatory || !canDeclineSupportEffect(s, ctx)) {
+          ctx.rest.unshift(...thenOps);
           break;
         }
         pushPrompt(s, {
           type: "effectConfirm",
           player: ctx.player,
           label: op.label,
-          thenOps: [
-            ...op.cost.map((cost) =>
-              cost.t === "archiveHand"
-                ? { ...cost, requireFullPayment: true }
-                : cost,
-            ),
-            ...op.then,
-          ],
+          thenOps,
           ctx,
         });
         return;
@@ -11005,6 +11761,12 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
               artName: op.artName,
               damage,
               overkill: ctx.lastOverkill,
+              ...(op.downedTimesPerTurn !== undefined
+                ? { timesPerTurn: op.downedTimesPerTurn }
+                : {}),
+              ...(src?.stack.cards[0]
+                ? { sourceCardUid: src.stack.cards[0] }
+                : {}),
             }
           : undefined;
         // 本文の特殊ダメージで既に致死でも、0アーツダメージで発生源やライフ免除を上書きしない。
@@ -11041,6 +11803,26 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         // ダウンさせたのがどのポジションのホロメンかを残す
         // (「相手のセンターホロメンをダウンさせた時」の判定に使う)
         ctx.lastArtDownedPos = ctx.lastArtDowned ? op.targetPos : undefined;
+        if (
+          ctx.lastArtDowned &&
+          op.damage > 0 &&
+          op.targetPos === "center" &&
+          src &&
+          s.swapOnCenterDown &&
+          stackNames(s, src.stack).includes(s.swapOnCenterDown)
+        ) {
+          ctx.rest.unshift({
+            t: "runTriggerAbilities",
+            player: op.targetPlayer,
+            abilities: [
+              {
+                id: `centerDown:${op.targetStackId}`,
+                label: "獅白杯",
+                ops: [{ t: "swapCenter", side: "own" }],
+              },
+            ],
+          });
+        }
         const attackerAbilities: TriggerAbility[] = [];
         if (
           op.damage > 0 &&
@@ -11238,7 +12020,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           );
           const ur =
             (specialReactive?.reactive.when === "dealtSpecial" &&
-            (specialReactive.reactive.targetCount ?? 1) ===
+            specialReactive.reactive.targetCount ===
               (op.opponentTargetCount ?? 1)
               ? specialReactive
               : null) ??
@@ -11288,7 +12070,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         const c = cardOf(s, pending.uid);
         // コストの支払いで付け先が消えた/付けられなくなった場合はアーカイブへ送る
         if (!st || (c.cardType === "support" && attachError(s, st, c))) {
-          s.players[ctx.player].archive.push(pending.uid);
+          putInArchive(s, s.players[ctx.player], [pending.uid]);
           log(
             s,
             ctx.player,
@@ -11296,7 +12078,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           );
           break;
         }
-        completePlayedAttach(s, ctx.player, st, pending.uid, pending.pos);
+        completePlayedAttach(s, ctx.player, st, pending.uid, pending.pos, ctx);
         break;
       }
       case "archiveRedirect": {
@@ -11309,7 +12091,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
         };
         const canAttach = hasAttachTarget(s, attachPrompt);
         if (op.choice === "archive" || !canAttach) {
-          s.players[op.owner].archive.push(op.uid);
+          putInArchive(s, s.players[op.owner], [op.uid]);
           if (op.recordArchived) (ctx.milled ??= []).push(op.uid);
           log(s, op.owner, `${cardOf(s, op.uid).name}をアーカイブしました`);
           break;
@@ -11362,30 +12144,20 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
             break;
           }
         }
-        // ダウン処理などでアーカイブ済みの場合はアーカイブから探す
+        // 4.1.4: 場外へ移ったカードは新しいカード。待機済み能力は解決する
+        // (10.8.7) が、先行回収後にコスト等でアーカイブした同UIDを
+        // ステージ上の発生源として追いかけてはならない。
         if (owner === null) {
-          for (const pid of [0, 1] as PlayerId[]) {
-            const i = s.players[pid].archive.indexOf(uid);
-            if (i >= 0) {
-              if (!toHand && !toDeckTop && !toDeckBottom) {
-                owner = pid; // すでにアーカイブにあるので移動不要
-                break;
-              }
-              s.players[pid].archive.splice(i, 1);
-              owner = pid;
-              break;
-            }
-          }
-          if (owner !== null && !toHand && !toDeckTop && !toDeckBottom) {
+          if (op.t === "archiveSelfSupport" && op.asCost) {
             log(
               s,
               ctx.player,
-              `${ctx.label}: ${cName}はすでにアーカイブにあります`,
+              `${ctx.label}: 対象カードがなくコストを支払えません`,
             );
-            break;
+            abortEffectRest(ctx);
           }
+          break;
         }
-        if (owner === null) break;
         if (toHand) {
           s.players[owner].hand.push(uid);
           log(s, ctx.player, `${ctx.label}: ${cName}を手札に戻しました`);
@@ -11396,7 +12168,7 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           s.players[owner].deck.push(uid);
           log(s, ctx.player, `${ctx.label}: ${cName}をデッキの下に戻しました`);
         } else {
-          s.players[owner].archive.push(uid);
+          putInArchive(s, s.players[owner], [uid]);
           log(s, ctx.player, `${ctx.label}: ${cName}をアーカイブしました`);
         }
         break;
@@ -11419,11 +12191,13 @@ export function runOps(s: GameState, ctx: EffectContextData): void {
           t: "runTriggerAbilities",
           player: f.player,
           abilities,
+          defer: true,
         });
         break;
       }
     }
   }
+  if (s.phase === "playing" && !s.prompts.length) resolveArchiveGifts(s);
   if (s.phase === "playing" && s.prompts.length === 0 && !s.ruleResolution)
     checkDowns(s);
 }
@@ -11466,8 +12240,10 @@ export function effectAttachTargetError(
   stack: HolomenStack,
   card: SupportCard,
 ): string | null {
-  const attachErr = attachError(s, stack, card);
-  if (attachErr) return attachErr;
+  if (stack.id !== prompt.supportOriginStackId) {
+    const attachErr = attachError(s, stack, card);
+    if (attachErr) return attachErr;
+  }
   if (
     prompt.targetNames &&
     !prompt.targetNames.some((name) => stackNames(s, stack).includes(name))
@@ -11499,7 +12275,137 @@ export function effectAttachTargetError(
     if (!ids.includes(stack.id))
       return "この効果で選んだホロメンに付けてください";
   }
+  if (prompt.eligibleStackIds && !prompt.eligibleStackIds.includes(stack.id))
+    return "残りのカードもできるだけ付けられるホロメンを選んでください";
   return null;
+}
+
+/** 総合ルール5.17.3.4.1。同時に割り振るマスコットは最大枚数を付けられる先を選ぶ。 */
+export function maximalMascotAttachmentTargets(
+  s: GameState,
+  prompt: Extract<Prompt, { type: "effectAttach" }>,
+): number[] | undefined {
+  if (prompt.resume !== false || prompt.sameTarget) return;
+  const card = cardOf(s, prompt.uid);
+  if (card.cardType !== "support" || card.supportType !== "マスコット") return;
+
+  const remaining = [];
+  for (const next of s.prompts.slice(1)) {
+    if (
+      next.type !== "effectAttach" ||
+      next.player !== prompt.player ||
+      next.sameTarget
+    )
+      break;
+    const card = cardOf(s, next.uid);
+    if (card.cardType === "support" && card.supportType === "マスコット")
+      remaining.push({
+        prompt: { ...next, eligibleStackIds: undefined },
+        card,
+      });
+    if (next.resume !== false) break;
+  }
+  if (!remaining.length) return;
+
+  const recipients = allStacks(s.players[prompt.player]);
+  const current = { ...prompt, eligibleStackIds: undefined };
+  let maximum = -1;
+  let eligible: number[] = [];
+  for (const { pos, stack } of recipients) {
+    if (effectAttachTargetError(s, current, pos, stack, card)) continue;
+
+    // 残りのカードから付け先の枠まで増加路を探す。名称制限がある場合は、
+    // 付け先とカード名の組ごとに1枚分の枠を経由する。
+    type Edge = { to: number; capacity: number; reverse: Edge };
+    const graph: Edge[][] = [[], []];
+    const source = 0;
+    const sink = 1;
+    const node = () => graph.push([]) - 1;
+    function connect(from: number, to: number, capacity: number) {
+      const backward = { to: from, capacity: 0 } as Edge;
+      const forward = { to, capacity, reverse: backward };
+      backward.reverse = forward;
+      graph[from].push(forward);
+      graph[to].push(backward);
+    }
+
+    const cards = remaining.map((entry) => {
+      const id = node();
+      connect(source, id, 1);
+      return { ...entry, id };
+    });
+    for (const recipient of recipients) {
+      const target =
+        recipient.stack === stack
+          ? { ...stack, supports: [...stack.supports, current.uid] }
+          : recipient.stack;
+      const gift = giftOf(topCard(s, target));
+      const occupied = target.supports.filter((uid) => {
+        const attached = cardOf(s, uid);
+        return (
+          attached.cardType === "support" &&
+          attached.supportType === "マスコット"
+        );
+      }).length;
+      const slots = (gift.supportLimits?.["マスコット"] ?? 1) - occupied;
+      if (slots <= 0) continue;
+      const holder = node();
+      connect(holder, sink, slots);
+      const distinctNames =
+        gift.supportLimitDistinctNames?.includes("マスコット");
+      const names = new Map<string, number>();
+      for (const entry of cards) {
+        if (
+          effectAttachTargetError(
+            s,
+            entry.prompt,
+            recipient.pos,
+            target,
+            entry.card,
+          )
+        )
+          continue;
+        let destination = holder;
+        if (distinctNames) {
+          const name = entry.card.name;
+          const existing = names.get(name);
+          if (existing === undefined) {
+            destination = node();
+            names.set(name, destination);
+            connect(destination, holder, 1);
+          } else {
+            destination = existing;
+          }
+        }
+        connect(entry.id, destination, 1);
+      }
+    }
+
+    function augment(from: number, visited: Set<number>): boolean {
+      if (from === sink) return true;
+      visited.add(from);
+      for (const edge of graph[from]) {
+        if (
+          edge.capacity <= 0 ||
+          visited.has(edge.to) ||
+          !augment(edge.to, visited)
+        )
+          continue;
+        edge.capacity--;
+        edge.reverse.capacity++;
+        return true;
+      }
+      return false;
+    }
+    let count = 0;
+    while (augment(source, new Set())) count++;
+    if (count > maximum) {
+      maximum = count;
+      eligible = [];
+    }
+    if (count === maximum) eligible.push(stack.id);
+  }
+  return eligible;
 }
 
 /** effectAttachプロンプトの付け先が1つでもあるか */
@@ -11577,7 +12483,8 @@ function ruleDownCandidates(
         // ホロメンのいないスタックが残る
         entry.stack.cards.length > 0 &&
         !entry.stack.downResolving &&
-        entry.stack.damage >= effectiveMaxHp(s, entry.stack)
+        (entry.stack.downState ||
+          entry.stack.damage >= effectiveMaxHp(s, entry.stack))
       )
         candidates.push({ player: pid, pos: entry.pos, stack: entry.stack });
     }
@@ -11593,11 +12500,11 @@ function entryRuleAbilities(
   downedPos?: StagePosition,
 ): RuleDownAbility[] {
   const abilities: RuleDownAbility[] = [];
-  for (const uid of entry.stack.supports) {
+  for (const [i, uid] of entry.stack.supports.entries()) {
     const ops = collectTriggerOps(s, entry, events, uid, downedPos);
     if (ops.length === 0) continue;
     abilities.push({
-      id: `${prefix}:support:${uid}`,
+      id: `${prefix}:support:${i}`,
       player: entry.player,
       label: `「${cardOf(s, uid).name}」の能力`,
       sourceStackId: entry.stack.id,
@@ -11613,7 +12520,7 @@ function entryRuleAbilities(
   if (giftOps.length > 0) {
     const top = topCard(s, entry.stack);
     abilities.push({
-      id: `${prefix}:gift:${entry.stack.cards[0]}`,
+      id: `${prefix}:gift:${entry.stack.id}`,
       player: entry.player,
       label: `ギフト「${top.gift?.name ?? ""}」(${positionedHolomenName(s, entry.pos, entry.stack)})`,
       sourceStackId: entry.stack.id,
@@ -11712,9 +12619,7 @@ function downRewardRuleAbilities(
     abilities.push({
       id: `downReward:${downed.stack.id}:${index}`,
       player: cause.player,
-      label: reward.sourceLabel
-        ? `${reward.sourceLabel}のダウン時効果`
-        : `相手ホロメンのダウン時に発揮する効果（${index + 1}）`,
+      label: `${reward.sourceLabel}のダウン時効果`,
       sourceStackId: source?.id,
       ops,
     });
@@ -11739,7 +12644,7 @@ function downRuleAbilities(
   ) {
     const label = `ギフト「${top.gift?.name ?? ""}」(${positionedHolomenName(s, downed.pos, downed.stack)})`;
     abilities.push({
-      id: `downed:${downed.stack.id}:returnGift:${downed.stack.cards[0]}`,
+      id: `downed:${downed.stack.id}:returnGift`,
       player: downed.player,
       sourceStackId: downed.stack.id,
       label,
@@ -11811,7 +12716,18 @@ function downRuleAbilities(
         op.cond.c === "artDowned" &&
         (!op.cond.pos || op.cond.pos === downed.pos),
     );
-    if (artDown && artOps?.length)
+    const artDownSource =
+      cause.sourceStackId !== undefined
+        ? sourceHolomen(s, cause.sourceStackId)
+        : null;
+    const artDownKey =
+      artDown?.timesPerTurn !== undefined && cause.sourceStackId !== undefined
+        ? `artDown:${artDown.sourceCardUid ?? artDownSource?.cards[0] ?? cause.sourceStackId}:${artDown.artName}`
+        : undefined;
+    const artDownUnderLimit =
+      !artDownKey ||
+      (s.usedTriggersThisTurn[artDownKey] ?? 0) < artDown!.timesPerTurn!;
+    if (artDown && artOps?.length && artDownUnderLimit)
       abilities.push({
         id: `artDowned:${downed.stack.id}:${cause.sourceStackId}`,
         player: attacker,
@@ -11857,7 +12773,11 @@ function downRuleAbilities(
             true,
           )
         : null;
-    if (oppOshi && oppOshi.reactive.when === "downedOpp") {
+    if (
+      oppOshi &&
+      oppOshi.reactive.when === "downedOpp" &&
+      (!oppOshi.reactive.artDamageOnly || cause.artDamage)
+    ) {
       abilities.push({
         id: `oshi:downedOpp:${downed.stack.id}`,
         player: attacker,
@@ -11894,7 +12814,20 @@ function startRuleDown(
     cards: [...entry.stack.cards],
     yells: [...entry.stack.yells],
     supports: [...entry.stack.supports],
-    lifeLoss: noLife ? 0 : top.lifeOnDown,
+    lifeLoss: noLife
+      ? 0
+      : top.lifeOnDown +
+        entry.stack.supports.reduce((sum, uid) => {
+          const card = cardOf(s, uid);
+          if (card.cardType !== "support") return sum;
+          const b = passiveOf(card);
+          return (
+            sum +
+            (b.extraLifeLoss && passiveCondMatches(s, entry.stack, b.cond)
+              ? b.extraLifeLoss
+              : 0)
+          );
+        }, 0),
     lifeAccounted: false,
     wasCenter: entry.pos === "center",
     abilities: downRuleAbilities(s, entry, cause),
@@ -11937,6 +12870,17 @@ function executeRuleAbility(s: GameState, ability: RuleDownAbility): void {
     label: ability.label,
   };
   if (ability.artDownAbility) {
+    if (
+      ability.artDownAbility.timesPerTurn !== undefined &&
+      ability.sourceStackId !== undefined
+    ) {
+      const srcCardUid =
+        ability.artDownAbility.sourceCardUid ??
+        sourceHolomen(s, ability.sourceStackId)?.cards[0] ??
+        ability.sourceStackId;
+      const key = `artDown:${srcCardUid}:${ability.artDownAbility.artName}`;
+      s.usedTriggersThisTurn[key] = (s.usedTriggersThisTurn[key] ?? 0) + 1;
+    }
     ctx.artSourceStackId = ability.sourceStackId;
     ctx.artTargetStackId = current.stackId;
     ctx.artName = ability.artDownAbility.artName;
@@ -11978,6 +12922,7 @@ function finishRuleDown(s: GameState): void {
       ...pl.deck,
       ...pl.cheerDeck,
       ...pl.archive,
+      ...(pl.resolvingSupports ?? []),
       ...pl.holoPower,
       ...pl.life,
     ])
@@ -11992,12 +12937,13 @@ function finishRuleDown(s: GameState): void {
   yells = yells.filter((u) => !placed.has(u));
   supports = supports.filter((u) => !placed.has(u));
   // 回収でスタックが消えた場合も、付け替え済みのエールを誘発に数えない。
-  // 実際にアーカイブするエールで判定し、ダウンする保持者の能力も撤去前に収集する。
+  // 11.3.1.2で保持者が離れてから11.4.1で付属をアーカイブする。
+  // 退場済みの保持者自身のギフトは有効ではない (10.3.4.1)。
+  if (live) removeStack(s, p, live.pos);
   const yellAbilities =
     yells.length > 0
       ? collectYellArchivedTriggerAbilities(s, current.player)
       : [];
-  if (live) removeStack(s, p, live.pos);
   // アーカイブ置換 (公式Q521: 付いていたホロメンがダウンしてアーカイブされる
   // 場合も「アーカイブするかわりに付け替える」が働く)。スタックは撤去済みなので
   // 位置はダウン処理のスナップショットから渡す
@@ -12019,11 +12965,12 @@ function finishRuleDown(s: GameState): void {
     current.returnToHandUids?.includes(uid),
   );
   p.hand.push(...returned);
-  p.archive.push(
+  putInArchive(s, p, [
     ...cards.filter((uid) => !returned.includes(uid)),
     ...yells,
     ...supports,
-  );
+  ]);
+  resolveArchiveGifts(s);
   if (returned.length > 0)
     log(
       s,
@@ -12069,7 +13016,7 @@ function finishRuleDown(s: GameState): void {
     ...r,
     owner: current.player,
   }));
-  afterArchive.push({ t: "continueRuleProcessing" });
+  afterArchive.push({ t: "continueRuleProcessing", deferTriggers: true });
   if (redirected.length > 0)
     runOps(s, {
       player: current.player,
@@ -12149,14 +13096,26 @@ function continueRuleProcessing(s: GameState): void {
       continue;
     }
 
-    const candidates = ruleDownCandidates(s);
+    // 最後のライフを失った時点で敗北が成立する (1.2.1.2 / 11.2.1)。
+    // 同時ダウン(11.3.2)は両者のダウンをすべて完了させてからステージ空(11.2.2)を判定する。
+    // 一方、ダウン候補が残っていない状態で既にステージ空の敗北条件を満たしている場合、
+    // 相手のライフダメージ処理(11.5.1)へは進まない。
+    const lifeDepleted = state.lifeDepleted.some(Boolean);
+    const stageEmpty = ([0, 1] as PlayerId[]).some(
+      (pid) => allStacks(s.players[pid]).length === 0,
+    );
+    const candidates = lifeDepleted ? [] : ruleDownCandidates(s);
     if (candidates.length === 0) state.downBeforeLife = undefined;
+    const blockOppLifeOnEmpty = candidates.length === 0 && stageEmpty;
+    const canDrainLife = (pid: PlayerId) =>
+      state.lifeDamage[pid] > 0 &&
+      (!blockOppLifeOnEmpty || allStacks(s.players[pid]).length === 0);
     const lifePlayer = (
-      state.downBeforeLife
+      lifeDepleted || state.downBeforeLife
         ? null
-        : state.lifeDamage[s.turnPlayer] > 0
+        : canDrainLife(s.turnPlayer)
           ? s.turnPlayer
-          : state.lifeDamage[other(s.turnPlayer)] > 0
+          : canDrainLife(other(s.turnPlayer))
             ? other(s.turnPlayer)
             : null
     ) as PlayerId | null;
@@ -12185,6 +13144,19 @@ function continueRuleProcessing(s: GameState): void {
         return;
       }
       startRuleDown(s, own[0]);
+      continue;
+    }
+
+    // 11.5.1: 全ダウン完了後、同時発生していた能力起因のライフダメージを処理する。
+    if (
+      !lifeDepleted &&
+      !stageEmpty &&
+      state.deferredLifeDamage &&
+      state.deferredLifeDamage.some((n) => n > 0)
+    ) {
+      state.lifeDamage[0] += state.deferredLifeDamage[0];
+      state.lifeDamage[1] += state.deferredLifeDamage[1];
+      state.deferredLifeDamage = undefined;
       continue;
     }
 
@@ -12224,9 +13196,9 @@ function beginRuleProcessing(
   cause?: RuleDownCause,
 ): void {
   if (s.phase !== "playing") return;
-  // Q538 / 12.3.4：アーツ本文のダメージでHPを超えても、アーツダメージまで解決する。
+  // 11.1.2 / Q538 / 12.3.4：ダメージ置換の完了を、元の能力の完了と扱わない。
   // 中断中の状態はctxへ保存し、JSON往復後に古い再開位置へ戻らないようにする。
-  if (resume.rest.some((op) => op.t === "artDamage")) {
+  if (hasPendingDamage(resume)) {
     if (cause) deferRuleDown(resume, cause);
     return;
   }
@@ -12234,25 +13206,39 @@ function beginRuleProcessing(
   const pendingLife = resume.pendingLifeDamage ?? [0, 0];
   resume.pendingRuleCauses = undefined;
   resume.pendingLifeDamage = undefined;
+  const stageEmptied = resume.stageEmptied;
+  resume.stageEmptied = undefined;
+  const hasDownCandidates = ruleDownCandidates(s).length > 0;
   if (s.ruleResolution) {
-    s.ruleResolution.lifeDamage[0] += pendingLife[0];
-    s.ruleResolution.lifeDamage[1] += pendingLife[1];
+    if (hasDownCandidates) {
+      const def = (s.ruleResolution.deferredLifeDamage ??= [0, 0]);
+      def[0] += pendingLife[0];
+      def[1] += pendingLife[1];
+    } else {
+      s.ruleResolution.lifeDamage[0] += pendingLife[0];
+      s.ruleResolution.lifeDamage[1] += pendingLife[1];
+    }
     Object.assign(s.ruleResolution.causes, pendingCauses);
     if (cause?.targetStackId !== undefined)
       s.ruleResolution.causes[cause.targetStackId] = cause;
     return;
   }
-  if (ruleDownCandidates(s).length === 0 && pendingLife.every((n) => n === 0))
+  const stageEmpty =
+    stageEmptied &&
+    (allStacks(s.players[0]).length === 0 ||
+      allStacks(s.players[1]).length === 0);
+  if (!hasDownCandidates && pendingLife.every((n) => n === 0) && !stageEmpty)
     return;
   const causes: Record<number, RuleDownCause> = { ...pendingCauses };
   if (cause?.targetStackId !== undefined) causes[cause.targetStackId] = cause;
+  const deferAbilityLife = hasDownCandidates && pendingLife.some((n) => n > 0);
   s.ruleResolution = {
     resume,
     causes,
-    lifeDamage: [pendingLife[0], pendingLife[1]],
-    // 保留中のアーツ能力より先に致死対象を処理し、その後はQ160の1人ずつの順序を守る。
-    downBeforeLife:
-      pendingLife.some((n) => n > 0) && ruleDownCandidates(s).length > 0,
+    lifeDamage: deferAbilityLife ? [0, 0] : [pendingLife[0], pendingLife[1]],
+    ...(deferAbilityLife
+      ? { deferredLifeDamage: [pendingLife[0], pendingLife[1]] }
+      : {}),
     lifeDepleted: [false, false],
   };
 }
@@ -12295,7 +13281,8 @@ export function resolveRuleDownChoice(
   if (
     !entry ||
     entry.player !== pid ||
-    entry.stack.damage < effectiveMaxHp(s, entry.stack)
+    (!entry.stack.downState &&
+      entry.stack.damage < effectiveMaxHp(s, entry.stack))
   )
     throw new Error("選んだホロメンはダウン条件を満たしていません");
   s.prompts.shift();
@@ -12323,7 +13310,20 @@ function loseLifeByOppAbility(
   n: number,
   ctx: EffectContextData,
 ) {
-  if (s.lifeImmuneFromOppTurn?.[targetPid] === s.turn) {
+  const p = s.players[targetPid];
+  const protectedByBack =
+    s.turnPlayer !== targetPid &&
+    s.step === "performance" &&
+    p.back.some((st) => {
+      const guard = giftOf(topCard(s, st)).backLifeGuard;
+      return (
+        guard &&
+        allStacks(p).filter(({ stack }) =>
+          stackNames(s, stack).includes(guard.name),
+        ).length >= guard.n
+      );
+    });
+  if (protectedByBack || s.lifeImmuneFromOppTurn?.[targetPid] === s.turn) {
     log(s, targetPid, `相手の能力によるライフ減少 (-${n}) を無効にしました`);
     return;
   }

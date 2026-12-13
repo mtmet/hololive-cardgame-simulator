@@ -255,5 +255,11 @@ export function useCardDrag(handlers: {
     }
   };
 
-  return { press };
+  const cancel = () => {
+    const wasDragging = stateRef.current?.dragging;
+    cleanupRef.current();
+    if (wasDragging) handlersRef.current.onCancel();
+  };
+
+  return { press, cancel };
 }

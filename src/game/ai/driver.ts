@@ -8,6 +8,7 @@
 import type { GameState, PlayerId } from "../types";
 import { gameViewFor } from "../view";
 import { activeSeatOf, enumerateCandidates, tryAction } from "./legalMoves";
+import { mainMoveHistory, repeatableAction } from "./moveHistory";
 import { orderCandidates } from "./policy";
 import type { AiOptions, PlannedMove } from "./types";
 
@@ -59,24 +60,47 @@ export function planCpuMove(
       delayMs: prompt.duration,
     };
 
-  const candidates = enumerateCandidates(s, seat, options.rng);
-  if (candidates.length === 0)
-    throw new Error(`CPUの合法手がありません (${describeSituation(s, seat)})`);
-
   // 方策は非公開情報を除いた観測だけで並べ替える (カンニング防止)。
-  // randomは観測を読まないため、ビュー生成は遅延させる。
+  // Easyは観測を読まないため、ビュー生成は遅延させる。
   let cachedView: GameState | null = null;
   const getView = () => (cachedView ??= gameViewFor(s, seat));
-  const ordered = orderCandidates(getView, seat, candidates, options);
+  const tacticalPicks =
+    options.level === "master" &&
+    (prompt?.type === "effectPickCard" || prompt?.type === "effectArchiveHand");
+  const candidates = enumerateCandidates(
+    tacticalPicks ? getView() : s,
+    seat,
+    options.rng,
+    tacticalPicks,
+    options.level === "master",
+  );
+  if (candidates.length === 0)
+    throw new Error(`CPUの合法手がありません (${describeSituation(s, seat)})`);
+  const history =
+    (options.level === "expert" || options.level === "master") &&
+    !prompt &&
+    s.step === "main" &&
+    candidates.some(({ action }) => repeatableAction(action))
+      ? mainMoveHistory(getView(), seat, options)
+      : null;
+  const available = history
+    ? candidates.filter(
+        ({ action }) => !history.moves.has(history.position, action, s.rev),
+      )
+    : candidates;
+  const ordered = orderCandidates(getView, seat, available, options);
 
   const targetIntervalMs =
     ACTION_INTERVAL_MIN_MS +
     Math.floor(
       options.rng() * (ACTION_INTERVAL_MAX_MS - ACTION_INTERVAL_MIN_MS),
     );
-  for (const candidate of ordered)
-    if (!candidate.verify || tryAction(s, seat, candidate.action))
-      return { action: candidate.action, delayMs: targetIntervalMs };
+  for (const { action, verify } of ordered) {
+    if (verify && !tryAction(s, seat, action)) continue;
+    if (history && repeatableAction(action))
+      history.moves.record(history.position, action, s.rev);
+    return { action, delayMs: targetIntervalMs };
+  }
 
   throw new Error(
     `CPUの候補がすべて不合法でした (${describeSituation(s, seat)})`,

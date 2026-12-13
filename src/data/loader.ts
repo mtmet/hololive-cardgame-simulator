@@ -20,16 +20,19 @@ function hasContent(e: { name?: string; description?: string } | undefined) {
   return !!e && (!!e.name || !!e.description);
 }
 
-function normalizeCardImages(id: string, images: string[] | undefined) {
+function normalizeCardImages(id: string, images: string[]) {
   const filenamePattern = new RegExp(
     `^${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:_(?:[2-9]|[1-9]\\d+))?\\.png$`,
     "i",
   );
-  const safeImages = (images ?? []).filter(
-    (filename, index, all) =>
-      filenamePattern.test(filename) && all.indexOf(filename) === index,
-  );
-  return safeImages.length > 0 ? safeImages : [`${id}.png`];
+  if (
+    !Array.isArray(images) ||
+    images.length === 0 ||
+    images.some((filename) => !filenamePattern.test(filename)) ||
+    new Set(images).size !== images.length
+  )
+    throw new Error(`カード画像の定義が不正です: ${id}`);
+  return images;
 }
 
 function normalizeHolomen(d: HolomenCardData): HolomenCard {
@@ -156,7 +159,7 @@ export function cardNames(card: Card): string[] {
     ...new Set([
       card.name,
       ...(card.cardType === "holomen" || card.cardType === "support"
-        ? (card.extraNames ?? [])
+        ? card.extraNames
         : []),
     ]),
   ];
@@ -171,13 +174,14 @@ export function holomenHasName(card: HolomenCard, name: string): boolean {
 // 画像パス (vite publicDir=data により /card_images/... で配信)
 // ------------------------------------------------------------
 
-const YELL_COLOR_HEX: Record<string, string> = {
+const YELL_COLOR_HEX: Record<Color, string> = {
   白: "#f5f5f0",
   緑: "#3faf5f",
   赤: "#e04545",
   青: "#3f7fdf",
   紫: "#9b59d0",
   黄: "#e8c832",
+  無: "#999",
 };
 
 export interface CardImageVariant {
@@ -195,14 +199,12 @@ export function cardImageVariants(cardId: string): CardImageVariant[] {
   }));
 }
 
-export function cardImageUrl(cardId: string, imageKey?: string): string | null {
-  // エールを含め通常のカード画像を使う。
-  // 画像が存在しない場合は UI 側の onError フォールバックで色チップ表示になる。
+export function cardImageUrl(cardId: string, imageKey?: string): string {
   const card = getCard(cardId);
-  const filename = card.imageVariants.includes(imageKey ?? "")
-    ? imageKey!
-    : card.imageVariants[0];
-  return filename ? `/card_images/${filename}` : null;
+  const filename = imageKey ?? card.imageVariants[0];
+  if (!card.imageVariants.includes(filename))
+    throw new Error(`未知のカード画像: ${filename}`);
+  return `/card_images/${filename}`;
 }
 
 export function cardBackUrl(kind: "holomen" | "yell"): string {
@@ -210,5 +212,5 @@ export function cardBackUrl(kind: "holomen" | "yell"): string {
 }
 
 export function yellColorHex(color: Color): string {
-  return YELL_COLOR_HEX[color] ?? "#999";
+  return YELL_COLOR_HEX[color];
 }

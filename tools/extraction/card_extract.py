@@ -511,27 +511,6 @@ def check_project_child(path):
     return path
 
 
-def replace_data_contents(staging, target, backup):
-    """data自体を移動できない場合も、失敗時に旧内容を復元して更新する。"""
-    backup.mkdir()
-    moved_old = []
-    moved_new = []
-    try:
-        for path in sorted(target.iterdir()):
-            path.rename(backup / path.name)
-            moved_old.append(path.name)
-        for path in sorted(staging.iterdir()):
-            path.rename(target / path.name)
-            moved_new.append(path.name)
-    except BaseException:
-        for name in reversed(moved_new):
-            (target / name).rename(staging / name)
-        for name in reversed(moved_old):
-            (backup / name).rename(target / name)
-        backup.rmdir()
-        raise
-
-
 def publish_data(staging):
     staging = check_project_child(staging)
     target = check_project_child(OUTPUT_DIR)
@@ -539,26 +518,14 @@ def publish_data(staging):
         raise ValueError("dataの置換対象が不正です")
     backup = check_project_child(Path(tempfile.mkdtemp(prefix=".data-previous-", dir=PROJECT_DIR)))
     backup.rmdir()
-    keep_directory = False
     if target.exists():
-        try:
-            target.rename(backup)
-        except PermissionError:
-            keep_directory = True
-    if keep_directory:
-        replace_data_contents(staging, target, backup)
-    else:
-        try:
-            staging.rename(target)
-        except BaseException as error:
-            if backup.exists():
-                backup.rename(target)
-            else:
-                raise
-            if isinstance(error, PermissionError):
-                replace_data_contents(staging, target, backup)
-            else:
-                raise
+        target.rename(backup)
+    try:
+        staging.rename(target)
+    except BaseException:
+        if backup.exists():
+            backup.rename(target)
+        raise
     if backup.exists():
         check_project_child(backup)
         shutil.rmtree(backup)

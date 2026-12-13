@@ -3,12 +3,36 @@ import type {
   GameState,
   PlayerId,
   LogEntry,
+  PublicBoardCounts,
   DiceResultSummary,
 } from "../types";
 import { isPublicUid } from "../view";
 import { queueFxWaitMarker } from "./animation";
 import { cardOf, findStackById } from "./state";
 import type { AnimationSource } from "./types";
+
+/** 非公開の手札条件が合わない場合も、相手・観戦者には辞退時と同じ文を送る。 */
+export const EFFECT_DECLINED_TEXT = "効果の使用を見送りました";
+
+/** 全履歴と各手の差分のどちらでも、前回の番号より新しいログだけを読む。 */
+export function logEntriesAfter(log: readonly LogEntry[], lastId: number) {
+  let start = log.length;
+  while (start > 0 && log[start - 1].id > lastId) start--;
+  return log.slice(start);
+}
+
+export function publicBoardCounts(state: GameState): PublicBoardCounts {
+  const side = (seat: PlayerId) => {
+    const p = state.players[seat];
+    return {
+      life: p.life.length,
+      hand: p.hand.length,
+      deck: p.deck.length,
+      stage: Number(!!p.center) + Number(!!p.collab) + p.back.length,
+    };
+  };
+  return [side(0), side(1)];
+}
 
 /** エールは名称のみ、他のカードは同名の別番号を区別できる表示。内部UIDは出さない。 */
 export function cardLogLabel(s: GameState, uid: string): string {
@@ -35,7 +59,7 @@ export function logTurnStart(s: GameState) {
     undefined,
     undefined,
     undefined,
-    { turnStart: true },
+    { turnStart: true, board: publicBoardCounts(s) },
   );
 }
 
@@ -57,11 +81,20 @@ export function logMulliganRedraw(
   player: PlayerId,
   text: string,
   uids: string[],
+  publicText?: string,
 ) {
-  appendGameLog(s, player, text, undefined, undefined, {
-    kind: "mulligan",
-    uids: [...uids],
-  });
+  appendGameLog(
+    s,
+    player,
+    text,
+    undefined,
+    undefined,
+    {
+      kind: "mulligan",
+      uids: [...uids],
+    },
+    publicText ? { privateTo: player, publicText } : undefined,
+  );
 }
 
 /** 引いた直後の手札末尾を記録する。0枚のときは手札全体を記録しない。 */
@@ -143,12 +176,6 @@ export function logDice(
   });
 }
 
-/**
- * ログは状態同期・永続化・画面描画のすべてに含まれるため、無制限に保持しない。
- * 直近500件あれば、対戦中の確認用途と演出の新着判定には十分な量を確保できる。
- */
-export const MAX_GAME_LOG_ENTRIES = 500;
-
 export function appendGameLog(
   state: GameState,
   player: PlayerId | null,
@@ -156,32 +183,12 @@ export function appendGameLog(
   combat?: LogEntry["combat"],
   animation?: LogEntry["animation"],
   draw?: LogEntry["draw"],
-  details?: Pick<LogEntry, "privateTo" | "publicText" | "turnStart">,
+  details?: Pick<LogEntry, "privateTo" | "publicText" | "turnStart" | "board">,
 ) {
-  if (state.log.length > 0 && !Number.isSafeInteger(state.log.at(-1)?.id)) {
-    state.log = normalizeGameLog(state.log);
-  }
   const id = (state.log.at(-1)?.id ?? 0) + 1;
   const entry: LogEntry = { id, turn: state.turn, player, text, ...details };
   if (combat) entry.combat = combat;
   if (animation) entry.animation = animation;
   if (draw) entry.draw = draw;
   state.log.push(entry);
-  const overflow = state.log.length - MAX_GAME_LOG_ENTRIES;
-  if (overflow > 0) state.log.splice(0, overflow);
-}
-
-/** schema 31以前の連番を持たない保存データも、そのまま再開できるようにする。 */
-export function normalizeGameLog(log: LogEntry[]): LogEntry[] {
-  let lastId = 0;
-  const normalized = log.map((entry) => {
-    const storedId = Number(entry.id);
-    const id =
-      Number.isSafeInteger(storedId) && storedId > lastId
-        ? storedId
-        : lastId + 1;
-    lastId = id;
-    return entry.id === id ? entry : { ...entry, id };
-  });
-  return normalized.slice(-MAX_GAME_LOG_ENTRIES);
 }

@@ -93,6 +93,9 @@ export function EffectPickDialog({
       }
     : myPrompt;
   const guidance = pickGuidance(selectionPrompt, seat);
+  const deckPreview = myPrompt.deckPreview;
+  const deckLabel = myPrompt.from === "cheer" ? "エールデッキ" : "デッキ";
+  const inspectOnly = deckPreview !== undefined && myPrompt.pickMax === 0;
   const selectedUids = [...multiSelect];
   const selectionError = E.effectPickCardSelectionError(
     game,
@@ -110,11 +113,17 @@ export function EffectPickDialog({
       toggleBoundedSelection(current, uid, myPrompt.pickMax),
     );
   };
-  const stageYellHolderLabel = (uid: string): string | null => {
-    if (myPrompt.from !== "stageYells") return null;
-    const owner = myPrompt.yellOwner ?? seat;
+  const stageCardHolderLabel = (uid: string): string | null => {
+    if (myPrompt.from !== "stageYells" && myPrompt.from !== "stageSupports")
+      return null;
+    const owner =
+      myPrompt.from === "stageYells"
+        ? (myPrompt.yellOwner ?? seat)
+        : (myPrompt.supportOwner ?? seat);
     const holder = E.allStacks(game.players[owner]).find(({ stack }) =>
-      stack.yells.includes(uid),
+      myPrompt.from === "stageYells"
+        ? stack.yells.includes(uid)
+        : stack.supports.includes(uid),
     );
     if (!holder) return null;
     const position =
@@ -161,7 +170,9 @@ export function EffectPickDialog({
           <h3 id="effect-pick-title">
             {showUsageChoice
               ? "この効果を使用しますか？"
-              : `${guidance.title}（${multiSelect.size}/${myPrompt.pickMax}枚選択）`}
+              : inspectOnly
+                ? `${deckLabel}を確認`
+                : `${guidance.title}（${multiSelect.size}/${myPrompt.pickMax}枚選択）`}
           </h3>
           <section
             id="effect-pick-guidance"
@@ -183,22 +194,34 @@ export function EffectPickDialog({
                 }
               />
             )}
-            <p>
-              <strong>選ぶカード</strong>
-              {guidance.selection}
-            </p>
-            <p>
-              <strong>選択後</strong>
-              {guidance.result}
-            </p>
-            {guidance.notes.length > 0 && (
+            {inspectOnly ? (
+              <p className="pick-guidance-operation">
+                {myPrompt.dest === "stage" &&
+                E.stageCount(game.players[seat]) >= 6
+                  ? "ステージが満員です。"
+                  : "選べるカードがありません。"}
+                {deckLabel}の確認が終わったら「確定」を押してください。
+              </p>
+            ) : (
+              <>
+                <p>
+                  <strong>選ぶカード</strong>
+                  {guidance.selection}
+                </p>
+                <p>
+                  <strong>選択後</strong>
+                  {guidance.result}
+                </p>
+              </>
+            )}
+            {!inspectOnly && guidance.notes.length > 0 && (
               <ul className="pick-guidance-notes">
                 {guidance.notes.map((note) => (
                   <li key={note}>{note}</li>
                 ))}
               </ul>
             )}
-            {!showUsageChoice && (
+            {!showUsageChoice && !inspectOnly && (
               <p className="pick-guidance-operation">
                 カードをタップして選択／解除し、選び終えたら「確定」を押してください。
                 {selectionPrompt.pickMin === 0 &&
@@ -213,17 +236,17 @@ export function EffectPickDialog({
               </p>
             )}
           </section>
-          {!showUsageChoice && (
+          {!showUsageChoice && !inspectOnly && (
             <div className="pick-grid">
               {myPrompt.uids.map((uid) => {
-                const holderLabel = stageYellHolderLabel(uid);
+                const holderLabel = stageCardHolderLabel(uid);
                 const selectionOrder = [...multiSelect].indexOf(uid) + 1;
                 return (
                   <div className="pick-card-option" key={uid}>
                     <div className="modal-card-visual">
                       <CardView
                         cardId={game.uidToCard[uid]}
-                        artworkKey={game.uidToArtwork?.[uid]}
+                        artworkKey={game.uidToArtwork[uid]}
                         size="md"
                         selected={multiSelect.has(uid)}
                         className={pickable(uid) ? undefined : "card-dimmed"}
@@ -236,7 +259,7 @@ export function EffectPickDialog({
                           openCardPreview(
                             game.uidToCard[uid],
                             [],
-                            game.uidToArtwork?.[uid],
+                            game.uidToArtwork[uid],
                           )
                         }
                       />
@@ -253,6 +276,35 @@ export function EffectPickDialog({
                 );
               })}
             </div>
+          )}
+          {!showUsageChoice && deckPreview && deckPreview.length > 0 && (
+            <details className="pick-deck-preview">
+              <summary>
+                {inspectOnly ? `${deckLabel}のカード` : "選択対象外のカード"}（
+                {deckPreview.length}枚）
+              </summary>
+              <div className="pick-grid">
+                {deckPreview.map(({ cardId, artworkKey }, index) => (
+                  <div className="modal-card-option" key={`${cardId}:${index}`}>
+                    <div className="modal-card-visual">
+                      <CardView
+                        cardId={cardId}
+                        artworkKey={artworkKey}
+                        size="md"
+                        lazy
+                      />
+                      <CardPreviewButton
+                        cardName={getCard(cardId).name}
+                        className="modal-card-zoom"
+                        onPreview={() =>
+                          openCardPreview(cardId, [], artworkKey)
+                        }
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </details>
           )}
           {!showUsageChoice && hasUnpickable && (
             <p className="muted">
@@ -282,15 +334,29 @@ export function EffectPickDialog({
               </button>
             </div>
           ) : (
-            <button
-              className="primary"
-              disabled={selectionError !== null}
-              onClick={() =>
-                dispatch({ type: "resolveEffectPickCard", uids: selectedUids })
-              }
-            >
-              確定
-            </button>
+            <div className="pick-use-actions">
+              <button
+                className="primary"
+                disabled={selectionError !== null}
+                onClick={() =>
+                  dispatch({
+                    type: "resolveEffectPickCard",
+                    uids: selectedUids,
+                  })
+                }
+              >
+                確定
+              </button>
+              {hasUsageChoice && (
+                <button
+                  onClick={() =>
+                    dispatch({ type: "resolveEffectPickCard", uids: [] })
+                  }
+                >
+                  使用しない
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>

@@ -1,0 +1,70 @@
+/* 飛翔中のカードと効果名に、発動した演出と同じ色を使う。 */
+.draw-fx-label {
+  --cue: var(--draw-color);
+}
+.action-fx-label {
+  --cue: var(--action-color);
+}
+.state-fx-label {
+  --cue: var(--state-color);
+}
+.combat-fx-name {
+  --cue: var(--combat-color);
+}
+
+.draw-fx-label,
+.action-fx-label,
+.state-fx-label,
+.combat-fx-name {
+  background:
+    linear-gradient(115deg, rgba(var(--cue), 0.14), transparent 50%), #091532f5;
+  border-color: rgba(var(--cue), 0.85);
+  color: color-mix(in srgb, rgb(var(--cue)) 72%, white);
+  border-radius: 6px;
+  box-shadow:
+    0 3px 10px #02082952,
+    0 0 9px rgba(var(--cue), 0.25);
+}
+/* ターン開始と同じく画面中央に発動名を置く。発動元の光はカード座標のまま。 */
+.resolution-fx-effect,
+.oshi-skill-fx-effect {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.resolution-fx-effect-banner {
+  --cue: var(--resolution-color);
+  --edge: var(--resolution-accent);
+}
+.oshi-skill-fx-banner {
+  --cue: var(--oshi-color);
+  --edge: var(--oshi-accent);
+  grid-template-columns: minmax(0, 1fr);
+}
+.resolution-fx-effect-banner,
+.oshi-skill-fx-banner {
+  position: relative;
+  color: white;
+  background:
+    linear-gradient(
+      110deg,
+      rgba(var(--edge), 0.82),
+      transparent 22% 78%,
+      rgba(var(--cue), 0.55)
+    ),
+    repeating-linear-gradient(
+      120deg,
+      transparent 0 9px,
+      #fff1 10px,
+      transparent 11px 18px
+    ),
+    #0b1546f5;
+  border-block: 2px solid rgb(var(--cue));
+  --banner-shape: polygon(14px 0, 100% 0, calc(100% - 14px) 100%, 0 100%);
+  text-shadow: 0 2px 4px #040932;
+}
+:is(.resolution-fx-effect-banner, .oshi-skill-fx-banner) span {
+  color: color-mix(in srgb, rgb(var(--cue)) 78%, white);
+  font-size: 11px;
+}

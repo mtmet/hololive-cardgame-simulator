@@ -31,7 +31,7 @@ export {
 } from "./effects/oshi";
 export { parseCardFilter } from "./effects/filters";
 export { parseArtCostMods, parseArtGates } from "./effects/costs";
-export { parseEffect } from "./effects/compound";
+export { parseEffect, parseSupportEffect } from "./effects/compound";
 export { parseGift } from "./effects/gifts";
 export { parsePassive } from "./effects/passive";
 export {

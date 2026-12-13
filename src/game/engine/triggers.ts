@@ -53,13 +53,19 @@ export function collectStepTriggerAbilities(
   return abilities;
 }
 
-export function collectSelfEndStepStartAbilities(
+export function collectTurnEndAbilities(
   s: GameState,
   pid: PlayerId,
 ): TriggerAbility[] {
-  const abilities = collectStepTriggerAbilities(s, pid, "selfEndStepStart");
+  const abilities: TriggerAbility[] = [];
   const p = s.players[pid];
   const endOshi = cardOf(s, p.oshiUid) as OshiCard;
+  if (endOshi.stageOshiSkill?.name === "社長の一手")
+    abilities.push({
+      id: `stageOshi:end:${pid}`,
+      label: "推しステージスキル「社長の一手」",
+      ops: [{ t: "returnTopLife" }],
+    });
   if (
     endOshi.stageOshiSkill?.name === "浜辺のヴィーナス" &&
     p.center &&
@@ -70,7 +76,6 @@ export function collectSelfEndStepStartAbilities(
     abilities.push({
       id: `endOshi:${pid}:浜辺のヴィーナス:${s.turn}`,
       label: "推しステージスキル「浜辺のヴィーナス」",
-      sourceStackId: p.center.id,
       ops: [
         { t: "holoPowerFromDeck", n: 1 },
         {
@@ -90,7 +95,6 @@ export function collectSelfEndStepStartAbilities(
     abilities.push({
       id: `endOshi:${pid}:${s.turn}`,
       label: "推しステージスキル「もう金曜だねルイ姉」",
-      sourceStackId: p.center.id,
       ops: [{ t: "drawUntil", n: 4 }],
     });
   }
@@ -104,13 +108,15 @@ export function collectSelfEndStepStartAbilities(
   delayed.forEach((m, i) =>
     abilities.push({
       id: `endDelayed:${pid}:${s.turn}:${i}`,
-      label: "エンドステップ開始時の遅延効果",
-      ops: [{ t: "archiveStageYell", n: m.archiveStageYellAtEnd! }],
+      label: "ターン終了時の遅延効果",
+      ops: [
+        { t: "archiveStageYell", n: m.archiveStageYellAtEnd!, partial: true },
+      ],
     }),
   );
 
-  const ur = usableOshiReactive(s, pid, "selfEndStepStart", null);
-  if (ur && ur.reactive.when === "selfEndStepStart") {
+  const ur = usableOshiReactive(s, pid, "selfTurnEnd", null);
+  if (ur && ur.reactive.when === "selfTurnEnd") {
     abilities.push({
       id: `endReactive:${pid}:${ur.skill.name}:${s.turn}`,
       label: `${ur.sp ? "SP" : ""}推しスキル「${ur.skill.name}」`,
@@ -149,18 +155,22 @@ export function collectAllyPlayedOps(
       )
         continue;
       if (!triggerFires(s, pid, e.pos, def, key)) continue;
+      const label = `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」(${positionedHolomenName(s, e.pos, e.stack)})`;
       logEffect(
         s,
         pid,
-        `▶ ギフト「${topCard(s, e.stack).gift?.name ?? ""}」(${positionedHolomenName(s, e.pos, e.stack)})が発動します`,
+        `▶ ${label}が発動します`,
         `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」`,
         { sourceStackId: e.stack.id },
       );
       abilities.push({
         id: `${key}:${abilities.length}`,
-        label: `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」(${positionedHolomenName(s, e.pos, e.stack)})`,
+        label,
         sourceStackId: e.stack.id,
-        ops: structuredClone(def.ops) as Op[],
+        ops: triggerDefOps(def, key, label, [
+          { t: "setSource", stackId: e.stack.id },
+          ...(structuredClone(def.ops) as Op[]),
+        ]),
       });
     }
   }
@@ -193,21 +203,22 @@ export function collectOshiSkillUsedAbilities(
         continue;
       if (def.skillName && def.skillName !== skillName) continue;
       if (!triggerFires(s, pid, e.pos, def, key)) continue;
+      const label = `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」(${positionedHolomenName(s, e.pos, e.stack)})`;
       logEffect(
         s,
         pid,
-        `▶ ギフト「${topCard(s, e.stack).gift?.name ?? ""}」(${positionedHolomenName(s, e.pos, e.stack)})が発動します`,
+        `▶ ${label}が発動します`,
         `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」`,
         { sourceStackId: e.stack.id },
       );
       abilities.push({
         id: `${key}:${abilities.length}`,
-        label: `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」(${positionedHolomenName(s, e.pos, e.stack)})`,
+        label,
         sourceStackId: e.stack.id,
-        ops: [
+        ops: triggerDefOps(def, key, label, [
           { t: "setSource", stackId: e.stack.id },
           ...(structuredClone(def.ops) as Op[]),
-        ],
+        ]),
       });
     }
   }
@@ -246,6 +257,7 @@ export function collectOshiStageTriggerAbilities(
   pid: PlayerId,
   event: "artUsed" | "returnedToDeck",
   subject: HolomenStack,
+  byOwner = true,
 ): TriggerAbility[] {
   const oshi = cardOf(s, s.players[pid].oshiUid);
   if (oshi.cardType !== "oshi" || !oshi.stageOshiSkill) return [];
@@ -259,6 +271,7 @@ export function collectOshiStageTriggerAbilities(
     ops = [{ t: "holoPowerFromDeck", n: 1 }];
   } else if (
     event === "returnedToDeck" &&
+    byOwner &&
     skill.name === "はあちゃまなう" &&
     s.turnPlayer === pid &&
     stackNames(s, subject).includes("赤井はあと")
@@ -287,7 +300,7 @@ export function collectOshiStageActionAbilities(
 ): TriggerAbility[] {
   const c = cardOf(s, s.players[pid].oshiUid) as OshiCard,
     skill = c.stageOshiSkill;
-  if (!skill || s.turnPlayer !== pid) return [];
+  if (!skill) return [];
   const support = supportUid ? cardOf(s, supportUid) : null;
   let ops: Op[] | null = null;
   if (
@@ -339,6 +352,7 @@ export function collectReturnedToDeckAbilities(
   s: GameState,
   pid: PlayerId,
   returned: HolomenStack,
+  byOwner = true,
 ): TriggerAbility[] {
   if (s.phase !== "playing") return [];
   const abilities = collectOshiStageTriggerAbilities(
@@ -346,6 +360,7 @@ export function collectReturnedToDeckAbilities(
     pid,
     "returnedToDeck",
     returned,
+    byOwner,
   );
   for (const e of allStacks(s.players[pid])) {
     if (e.stack.id === returned.id) continue;
@@ -369,10 +384,10 @@ export function collectReturnedToDeckAbilities(
         id: `returnedToDeck:${returned.id}:${e.stack.id}:${index++}`,
         label,
         sourceStackId: e.stack.id,
-        ops: [
+        ops: triggerDefOps(def, key, label, [
           { t: "setSource", stackId: e.stack.id },
           ...(structuredClone(def.ops) as Op[]),
-        ],
+        ]),
       });
     }
   }
@@ -544,10 +559,10 @@ export function collectAllyCollabedAbilities(
         id: `allyCollabed:${collabed.id}:${e.stack.id}:${index++}`,
         label,
         sourceStackId: e.stack.id,
-        ops: [
+        ops: triggerDefOps(def, key, label, [
           { t: "setSource", stackId: e.stack.id },
           ...(structuredClone(def.ops) as Op[]),
-        ],
+        ]),
       });
     }
   }
@@ -562,7 +577,7 @@ export function collectAllyDealtSpecialAbilities(
   damage: number,
 ): TriggerAbility[] {
   const abilities: TriggerAbility[] = [];
-  const oshiName = cardOf(s, s.players[pid].oshiUid).name;
+  const oshiNames = cardNames(cardOf(s, s.players[pid].oshiUid));
   for (const e of allStacks(s.players[pid])) {
     const g = giftOf(topCard(s, e.stack));
     const key = `giftAllyDealtSpecial:${e.stack.cards[0]}`;
@@ -573,7 +588,7 @@ export function collectAllyDealtSpecialAbilities(
         ? !def.subjectFilter || stackMatchesFilter(s, source, def.subjectFilter)
         : !!def.includeOshiSubject &&
           (!def.subjectFilter?.names ||
-            def.subjectFilter.names.includes(oshiName));
+            def.subjectFilter.names.some((name) => oshiNames.includes(name)));
       if (!subjectOk) continue;
       if (!triggerFires(s, pid, e.pos, def, key)) continue;
       const label = `ギフト「${topCard(s, e.stack).gift?.name ?? ""}」`;
@@ -581,7 +596,10 @@ export function collectAllyDealtSpecialAbilities(
         id: `${key}:${abilities.length}`,
         label,
         sourceStackId: e.stack.id,
-        ops: triggerDefOps(def, key, label, structuredClone(def.ops) as Op[]),
+        ops: triggerDefOps(def, key, label, [
+          { t: "setSource", stackId: e.stack.id },
+          ...(structuredClone(def.ops) as Op[]),
+        ]),
       });
     }
   }
@@ -623,10 +641,10 @@ export function collectAllyArtUsedAbilities(
         id: `allyArtUsed:${src.stack.id}:${e.stack.id}:${index++}`,
         label,
         sourceStackId: e.stack.id,
-        ops: [
+        ops: triggerDefOps(def, key, label, [
           { t: "setSource", stackId: e.stack.id },
           ...(structuredClone(def.ops) as Op[]),
-        ],
+        ]),
       });
     }
   }
@@ -674,10 +692,10 @@ export function collectAllyDamagedAbilities(
         id: `allyDamaged:${target.stack.id}:${e.stack.id}:${index++}`,
         label,
         sourceStackId: e.stack.id,
-        ops: [
+        ops: triggerDefOps(def, key, label, [
           { t: "setSource", stackId: e.stack.id },
           ...(structuredClone(def.ops) as Op[]),
-        ],
+        ]),
       });
     }
   }
@@ -694,7 +712,7 @@ export function collectSupportAttachedOps(
   if (s.phase !== "playing") return [];
   const entry = findStackById(s, stack.id);
   if (!entry) return [];
-  const supName = cardOf(s, supportUid).name;
+  const supNames = cardNames(cardOf(s, supportUid));
   const g = giftOf(topCard(s, stack));
   const key = `giftSupAttach:${stack.cards[0]}`;
   const abilities: TriggerAbility[] = collectOshiStageActionAbilities(
@@ -706,7 +724,10 @@ export function collectSupportAttachedOps(
   );
   for (const def of g.triggers) {
     if (def.event !== "supportAttached") continue;
-    if (def.attachedSupportNames && !def.attachedSupportNames.includes(supName))
+    if (
+      def.attachedSupportNames &&
+      !def.attachedSupportNames.some((n) => supNames.includes(n))
+    )
       continue;
     if (!triggerFires(s, pid, entry.pos, def, key)) continue;
     logEffect(
@@ -938,15 +959,25 @@ export function usableOshiReactives(
       !("includeOshi" in r && r.includeOshi)
     )
       continue;
+    if ("filter" in r && r.filter) {
+      if (matchStack) {
+        const matchEntry =
+          findStackById(s, matchStack.id) ??
+          s.lastKnownHolomen?.[matchStack.id] ??
+          null;
+        if (
+          (r.filter.position &&
+            (!matchEntry ||
+              !matchesPosition(matchEntry.pos, r.filter.position))) ||
+          !stackMatchesFilter(s, matchStack, r.filter)
+        )
+          continue;
+      } else if (!("includeOshi" in r && r.includeOshi)) {
+        continue;
+      }
+    }
     if (
-      "filter" in r &&
-      r.filter &&
-      !(matchStack
-        ? stackMatchesFilter(s, matchStack, r.filter)
-        : "includeOshi" in r && r.includeOshi)
-    )
-      continue;
-    if (
+      !deferPlayCheck &&
       "extraCond" in r &&
       r.extraCond &&
       !evalCond(s, { player: pid, rest: [], label: "" }, r.extraCond)

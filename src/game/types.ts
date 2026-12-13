@@ -25,7 +25,7 @@ export interface HolomenStack {
   yells: string[];
   /** 付いているサポート(ツール/マスコット/ファン)のuid */
   supports: string[];
-  /** 負っているダメージ */
+  /** 負っているダメージ。残りHP指定が最大HPを超えた場合は負数を保持する。 */
   damage: number;
   /** お休み状態 (横向き) */
   resting: boolean;
@@ -39,6 +39,8 @@ export interface HolomenStack {
   bloomedFromLevelThisTurn?: "Debut" | "1st" | "2nd" | "Spot";
   /** このパフォーマンスステップでアーツを使用したか */
   usedArtsThisTurn: boolean;
+  /** 効果によるダウン状態 (4.4.9 / 5.4.1)。HP・ダメージとは独立する。 */
+  downState?: boolean;
   /** 11.3 のダウン時能力を解決中 (同じホロメンへのダウン処理の再入を防ぐ) */
   downResolving?: boolean;
   /** 指定ターンに推しスキルで実際にアクティブになった履歴 */
@@ -169,6 +171,8 @@ export interface EffectContextData {
   sourceCardUid?: string;
   /** サポート本文で、正の枚数のドローか空でないデッキの検索を既に実行した。 */
   supportChangedState?: boolean;
+  /** 現在の一括付け替えで、少なくとも1枚を別の保持者へ実際に移した。 */
+  yellTransferPerformed?: boolean;
   /** トリガー元の付与サポートuid (「このツールを手札に戻す」等が参照) */
   sourceSupportUid?: string;
   /** 「能力追加」で付与先ホロメンが得た能力。サポートUIDは自身の移動等の参照用に残す。 */
@@ -177,12 +181,12 @@ export interface EffectContextData {
   artTargetStackId?: number;
   /** この1回のアーツ使用で最初に選んだ対象 (「同じホロメンに」の固定用) */
   artPrimaryTargetStackId?: number;
-  /** 実行中のアーツのindex (「このアーツをもう1回使う」の再構築用) */
-  artIndex?: number;
   /** 実行中のアーツ名 (共有アーツを含む) */
   artName?: string;
   /** アーツ効果(サイコロ等)で予約された「もう1回使う」の回数 (ダメージ解決後のrepeatArtCheckで消費) */
   repeatPending?: number;
+  paidHoloPower?: string[];
+  repeatDifferent?: boolean;
   /** 「同じホロメンに」と指定されたアーツ再使用の予約回数 */
   repeatSameTargetPending?: number;
   /** このアーツダメージは軽減されない */
@@ -197,6 +201,8 @@ export interface EffectContextData {
   pendingRuleCauses?: Record<number, RuleDownCause>;
   /** 能力のライフ減少を、能力終了後のルール処理まで保留する。 */
   pendingLifeDamage?: [number, number];
+  /** ダウン以外の効果でステージから最後のホロメンが離れた (11.2.2) */
+  stageEmptied?: boolean;
   /** 実行中のアーツダメージ累積 (アーツ効果のみ) */
   artBonus?: number;
   /** chooseBind で選択したホロメンのスタックID (直近) */
@@ -235,6 +241,7 @@ export interface EffectContextData {
   revealedHistory?: boolean;
   /** millDeck でアーカイブしたカードのuid */
   milled?: string[];
+  milledYellUnits?: number;
   /** 手札アーカイブを置換してアーカイブしたホロパワーのuid */
   replacementArchived?: string[];
   /** effectPickCard で選んで移動したカードのuid (「戻したホロメンX枚につき」等が参照) */
@@ -302,7 +309,7 @@ export type Prompt =
       duration: number;
       animationLogId: number;
       /** 待機対象の演出種別 (未指定はサイコロ) */
-      kind?: FxWaitKind;
+      kind?: FxWaitKind | "janken";
       resume: boolean;
       ctx: EffectContextData;
     }
@@ -368,6 +375,8 @@ export type Prompt =
        * 場合は「何もしない」(総合ルール5.17.4.1・1.3.2.1) 判定に使う。
        */
       originStackId?: number;
+      /** 最後の付け替えまでに、少なくとも1枚を別のホロメンへ移す必要がある。 */
+      requireYellTransfer?: boolean;
     }
   | { type: "chooseCenter"; player: PlayerId; reason: "reset" | "end" }
   // ---- 効果解決用 ----
@@ -436,6 +445,8 @@ export type Prompt =
       player: PlayerId;
       /** 選択肢のuid */
       uids: string[];
+      /** デッキやエールデッキの検索中に本人だけが閲覧できる、選択肢以外のカード。 */
+      deckPreview?: { cardId: string; artworkKey?: string }[];
       pickMin: number;
       pickMax: number;
       /** 選択可能なカードの条件 (uids内でもこれを満たすものだけ選べる) */
@@ -496,6 +507,8 @@ export type Prompt =
       shuffleAfter?: "deck" | "cheer" | "holo";
       /** cheerAssign用: 送付先の条件 */
       targetFilter?: TargetFilter;
+      /** 必須の一括付け替えで、少なくとも1枚の実移動が必要。 */
+      requireYellTransfer?: boolean;
       /** from=stageYells の場合のエール所持プレイヤー (省略時はplayer) */
       yellOwner?: PlayerId;
       /** from=stageSupports の場合のサポート所持プレイヤー (省略時はplayer。アーカイブ先も同じ) */
@@ -531,12 +544,16 @@ export type Prompt =
   | {
       type: "effectAttach";
       player: PlayerId;
+      /** 残りの装着枚数を最大にできる付け先 */
+      eligibleStackIds?: number[];
       /** この付与群のカードを全て同じホロメンに付ける */
       sameTarget?: boolean;
       /** 付けるカードのuid */
       uid: string;
       /** 付与成功までカードを保持する領域。未指定なら解決領域。 */
       source?: { player: PlayerId; zone: "deck" | "hand" | "archive" };
+      /** 付け替え確定までカードが付いている元のホロメン。 */
+      supportOriginStackId?: number;
       /** 付け先の名称制限 */
       targetNames?: string[];
       /** 付け先の汎用フィルタ (色/タグ等) */
@@ -606,17 +623,27 @@ export type GamePhase = "setup" | "playing" | "finished";
 export interface DiceResultSummary {
   label: string;
   value: number;
-  unit?: "回";
+  unit?: "回" | "枚";
 }
 
+interface PlayerBoardCounts {
+  life: number;
+  hand: number;
+  deck: number;
+  stage: number;
+}
+export type PublicBoardCounts = [PlayerBoardCounts, PlayerBoardCounts];
+
 export interface LogEntry {
-  /** ログ件数を上限管理しても新着を判定できる単調増加ID */
+  /** 対戦開始から連続するログ番号。 */
   id: number;
   turn: number;
   player: PlayerId | null;
   text: string;
   /** プレイヤーの操作ログから独立して表示するターン開始の区切り */
   turnStart?: true;
+  /** ターン開始時点の公開枚数。 */
+  board?: PublicBoardCounts;
   /** 指定プレイヤーだけに見せる詳細ログ。その他の視点では publicText に差し替える */
   privateTo?: PlayerId;
   publicText?: string;
@@ -643,8 +670,8 @@ export interface LogEntry {
         kind: "dice";
         label: string;
         results: number[];
-        /** 効果による変更前の実際の出目。古い保存データでは未指定。 */
-        rolledResults?: number[];
+        /** 効果による変更前の実際の出目。 */
+        rolledResults: number[];
         /** 同じ効果内の複数個をまとめるID。別の振り直しとは区別する。 */
         rollId?: number;
         /** この能力が参照する集計だけを表示する。 */
@@ -696,6 +723,9 @@ export interface RuleDownCause {
     artName: string;
     damage: number;
     overkill: number;
+    timesPerTurn?: number;
+    /** 発生源が場外へ離れて lastKnownHolomen に置換されても実カード単位の回数制限を保つ */
+    sourceCardUid?: string;
   };
 }
 
@@ -756,8 +786,10 @@ export interface RuleResolutionState {
   resume: EffectContextData;
   /** 対象スタックIDごとのダウン発生源 */
   causes: Record<number, RuleDownCause>;
-  /** 保留中のライフダメージ (11.5) */
+  /** 保留中のライフダメージ (11.5 / Q160: ダウン起因は直後に処理) */
   lifeDamage: [number, number];
+  /** ダウンと同時発生した能力起因のライフダメージ (11.5.1: 全ダウン完了後に処理) */
+  deferredLifeDamage?: [number, number];
   /** 能力から保留したライフ送付の前に、致死対象のダウンを開始する。 */
   downBeforeLife?: boolean;
   /** この一連のルール処理でライフが0になったプレイヤー */
@@ -779,6 +811,20 @@ export interface RuleResolutionState {
 }
 
 export interface GameState {
+  pendingArchiveGifts?: { player: PlayerId; uid?: string; sourceId?: number }[];
+  performanceDelays?: {
+    owner: PlayerId;
+    triggerPlayer: PlayerId;
+    centerId?: number;
+    discard?: number;
+  }[];
+  turnSkillCosts?: Record<string, number>;
+  swapOnCenterDown?: string;
+
+  /** 審判だけが保持し、終局時に公開する確定盤面の履歴。 */
+  replay?: import("./engine/replay").MatchReplay;
+  matchId: string;
+  startedAt: number;
   /** ステージを離れる直前の公開情報。カード参照は実カードと相関しない履歴専用UID。 */
   lastKnownHolomen?: Record<
     number,
@@ -808,7 +854,7 @@ export interface GameState {
   /** uid → カードID */
   uidToCard: Record<string, string>;
   /** uid → 既定以外のカード画像キー。未登録なら既定画像 */
-  uidToArtwork?: Record<string, string>;
+  uidToArtwork: Record<string, string>;
   /** 入力待ちキュー (先頭がアクティブ) */
   prompts: Prompt[];
   /**
@@ -839,7 +885,7 @@ export interface GameState {
   usedSupportTagTypesThisTurn: [string[], string[]];
   /** このターンに自分のデッキからアーカイブしたカード枚数 (プレイヤー別) */
   deckArchivedThisTurn: [number, number];
-  /** このターンに能力でサイコロを振った回数 (プレイヤー別、発生源ホロメン名→回数。推しは「(推し)」、サポートは「(サポート)」) */
+  /** 発生源ごとのサイコロ回数。通常はホロメン名、追加名称がある場合はカード番号、推しとサポートは各種別名で記録する。 */
   diceRollsThisTurn: [Record<string, number>, Record<string, number>];
   /** このターンに自分のホロメンがステージからデッキに戻ったか (プレイヤー別) */
   stageToDeckThisTurn: [boolean, boolean];
@@ -885,8 +931,8 @@ export interface GameState {
   /** ターン中のダウン報酬 (「自分の(#tag)ホロメンが相手のセンターホロメンをダウンさせた時、相手のライフ-X」) */
   downRewards?: {
     player: PlayerId;
-    /** 同時に待機する別の付与効果を見分ける公開ラベル。旧保存では省略可。 */
-    sourceLabel?: string;
+    /** 同時に待機する別の付与効果を見分ける公開ラベル。 */
+    sourceLabel: string;
     tag?: string;
     /** ダウンさせた側のホロメンをこのスタックに限定 (「選んだホロメンが〜」) */
     stackId?: number;

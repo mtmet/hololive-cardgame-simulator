@@ -8,14 +8,17 @@ import {
 } from "react";
 
 const HANDLE_SIZE = 8;
+export type SidebarSize = { width?: number; height: number };
 
 /** 本文だけをスクロールし、境界のドラッグでログの表示領域を調整する。 */
 export function GameSidebar({
   detail,
   log,
+  sizeMemory,
 }: {
   detail: ReactNode;
   log: ReactNode;
+  sizeMemory?: { current: SidebarSize | null };
 }) {
   const sidebarRef = useRef<HTMLElement>(null);
   const logId = useId();
@@ -30,10 +33,12 @@ export function GameSidebar({
     height: 0,
     horizontal: false,
   });
-  const [preferredSize, setPreferredSize] = useState<{
-    width?: number;
-    height: number;
-  }>({ height: 230 });
+  const [preferredSize, setPreferredSize] = useState<SidebarSize>(
+    () => sizeMemory?.current ?? { height: 230 },
+  );
+  useLayoutEffect(() => {
+    if (sizeMemory) sizeMemory.current = preferredSize;
+  }, [preferredSize, sizeMemory]);
   const [resizing, setResizing] = useState(false);
   useLayoutEffect(() => {
     const sidebar = sidebarRef.current!;

@@ -5,7 +5,6 @@ import type {
   StagePosition,
 } from "../../game/types";
 import * as E from "../../game/engine";
-import { getCard } from "../../data/loader";
 
 export function actionPhaseReason(
   game: GameState,
@@ -155,17 +154,8 @@ export function selectableStackIds(
     );
   }
   if (prompt.type === "effectAttach") {
-    const card = getCard(game.uidToCard[prompt.uid]);
     return new Set(
-      card.cardType === "support"
-        ? E.allStacks(own)
-            .filter(
-              ({ pos, stack }) =>
-                E.effectAttachTargetError(game, prompt, pos, stack, card) ===
-                null,
-            )
-            .map(({ stack }) => stack.id)
-        : [],
+      E.effectAttachTargetEntries(game, prompt).map(({ stack }) => stack.id),
     );
   }
   if (prompt.type === "effectTarget") {

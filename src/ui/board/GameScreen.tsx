@@ -1,4 +1,9 @@
+import { useDrawAnimations } from "../effects/useDrawAnimations";
+import { DrawAnimationLayer } from "../effects/drawFlights";
+import { ReplayAreaDialog } from "./ReplayAreaDialog";
+import { isReplayChoice, type ReplayArea } from "./replayAreas";
 import { EffectPickDialog } from "./dialogs/EffectPickDialog";
+import { targetEffectLabel } from "./dialogs/pickGuidance";
 import {
   EffectChoice,
   EffectInfoDialog,
@@ -10,7 +15,8 @@ import {
 import type { EffectInfo } from "./dialogs/EffectResolutionGuide";
 import { HandArea } from "./HandArea";
 import { GameMenu } from "./GameMenu";
-import type { Selection, MulliganVisualHand } from "./types";
+import { JankenDialog } from "../effects/JankenDialog";
+import type { Selection } from "./types";
 export type { DeckFlightGeometry } from "../effects/drawFlights";
 // 対戦画面の表示・操作：screen。
 import { getCard, yellColorHex } from "../../data/loader";
@@ -31,6 +37,7 @@ import {
   MagnifyIcon,
 } from "../cards/CardPreviewButton";
 import { CheerChip, CardView } from "../cards/CardView";
+import { CardPreviewContent } from "../cards/ArtworkPreviewDialog";
 import { GameCardDetail, GameDetailPanel } from "../cards/GameCardDetail";
 import { OshiDetail } from "../cards/OshiDetail";
 import { GameActionButton } from "../common/GameActionButton";
@@ -59,31 +66,10 @@ import {
   useStateChangeAnimations,
   StateChangeAnimationLayer,
 } from "../effects/StateChangeEffects";
-import {
-  isPrivateDrawUid,
-  drawnCardsSince,
-  returnedHandsSince,
-  drawAnimationDuration,
-  drawZoneSnapshot,
-  mulliganHandReturnLead,
-  mulliganDrawBatches,
-  MULLIGAN_RETURN_STAGGER_MS,
-  MULLIGAN_RETURN_DURATION_MS,
-  DRAW_FLIGHT_REMOVE_BUFFER_MS,
-  MULLIGAN_BATCH_INTERVAL_MS,
-  DRAW_CARD_STAGGER_MS,
-  drawAnimationCardId,
-  drawAnimationArtworkKey,
-  DRAW_FLIGHT_DURATION,
-  MULLIGAN_RETURN_START_MS,
-} from "../effects/drawAnimations";
-import type { DrawZoneSnapshot } from "../effects/drawAnimations";
-import { deckFlightGeometry, DrawAnimationLayer } from "../effects/drawFlights";
-import type { DrawFlight } from "../effects/drawFlights";
 import { PlayerBoard } from "./PlayerBoard";
 import type { DragPayload } from "./PlayerBoard";
 import { GameLogDialog } from "./dialogs/GameLogDialog";
-import { GameSidebar } from "./GameSidebar";
+import { GameSidebar, type SidebarSize } from "./GameSidebar";
 import {
   selectableStackIds,
   attachedSupportCardId,
@@ -99,7 +85,6 @@ import {
   cloneElement,
   useState,
   useRef,
-  useMemo,
   useEffect,
   useLayoutEffect,
 } from "react";
@@ -130,39 +115,23 @@ type CardPreviewState = {
   artworkKey?: string;
 };
 
-/** 引き直し前の手札を戻している間の、どのドローバッチにも属さない空の手札 */
-const HAND_RETURN_BATCH_INDEX = -1;
-
-type HandCardPosition = { left: number; top: number };
-
-const HAND_REFLOW_DURATION = 300;
-
-const HAND_DRAW_REFLOW_DELAY = 360;
-
-const HAND_DRAW_REFLOW_DURATION = 560;
-
-function scrollHandCardIntoView(handCards: HTMLElement, handCard: HTMLElement) {
-  const containerRect = handCards.getBoundingClientRect();
-  const cardRect = handCard.getBoundingClientRect();
-  const inset = 8;
-  if (cardRect.left < containerRect.left + inset)
-    handCards.scrollLeft -= containerRect.left + inset - cardRect.left;
-  else if (cardRect.right > containerRect.right - inset)
-    handCards.scrollLeft += cardRect.right - (containerRect.right - inset);
-}
-
 export function GameScreen({
   game,
+  reviewActions,
+  reviewSaveError,
   sendAction,
   actionError,
   seat,
   spectator = false,
+  replay,
   onExit,
   onHome,
   onRematch,
   exitLabel,
 }: {
   game: GameState;
+  reviewActions?: React.ReactNode;
+  reviewSaveError?: string;
   /** 操作をサーバーへ送り、サーバー確定状態の受信を待つ */
   sendAction: (action: GameAction) => void;
   /** サーバーが競合・権限・ルール違反で操作を拒否した時の通知 */
@@ -171,6 +140,14 @@ export function GameScreen({
   seat: PlayerId;
   /** 観戦モード: 全操作を無効化し、両者の手札を伏せて表示する */
   spectator?: boolean;
+  replay?: {
+    beforeStep: { current: ((next: GameState) => void) | null };
+    choiceAt: (promptIndex: number) => GameAction | undefined;
+    pause: () => void;
+    openLog: { current: (() => void) | null };
+    onMotionChange: (animating: boolean) => void;
+    sidebarSize: { current: SidebarSize | null };
+  };
   onExit: () => void;
   /** スマホのメニューから、対戦を保存してホームへ戻る。 */
   onHome?: () => void;
@@ -179,16 +156,32 @@ export function GameScreen({
   /** 勝敗画面の退出ボタンの文言 (既定は「ロビーへ戻る」) */
   exitLabel?: string;
 }) {
+  const replayMode = !!replay;
+  const [replayArea, setReplayArea] = useState<ReplayArea | null>(null);
+  const onInspectReplayArea = replay
+    ? (area: ReplayArea) => setReplayArea(area)
+    : undefined;
   const compact = useCompactGameLayout();
   const [logOpen, setLogOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!compact) setMenuOpen(false);
+  }, [compact]);
+  const replayOpenLog = replay?.openLog;
+  useLayoutEffect(() => {
+    if (!replayOpenLog) return;
+    replayOpenLog.current = () => setLogOpen(true);
+    return () => {
+      replayOpenLog.current = null;
+    };
+  }, [replayOpenLog]);
   const [selection, setSelection] = useState<Selection>(null);
   const [multiSelect, setMultiSelect] = useState<Set<string>>(new Set());
   const [cardPreview, setCardPreview] = useState<CardPreviewState | null>(null);
   const [effectInfo, setEffectInfo] = useState<EffectInfo | null>(null);
-  const [inspectedCard, setInspectedCard] = useState<CardPreviewState | null>(
-    null,
-  );
+  const [inspectedCard, setInspectedCard] = useState<
+    (CardPreviewState & { uid?: string }) | null
+  >(null);
   const [hiddenPickPromptKey, setHiddenPickPromptKey] = useState<string | null>(
     null,
   );
@@ -219,37 +212,65 @@ export function GameScreen({
     active: cardPreview !== null,
     onEscape: () => setCardPreview(null),
   });
-  const [drawFlights, setDrawFlights] = useState<DrawFlight[]>([]);
-  const [drawingUids, setDrawingUids] = useState<Set<string>>(new Set());
-  const [mulliganVisualHand, setMulliganVisualHand] =
-    useState<MulliganVisualHand | null>(null);
-  const [deferredLogIds, setDeferredLogIds] = useState<Set<number>>(new Set());
   const combatEffects = useCombatAnimations(game);
   const oshiSkillEffects = useOshiSkillAnimations(game);
-  const resolutionEffects = useResolutionAnimations(game);
+  const { effects: resolutionEffects, clock: resolutionClock } =
+    useResolutionAnimations(game, replayMode);
   const { effects: stateChangeEffects, hpChangeDelays } =
     useStateChangeAnimations(game);
   const logRef = useRef<HTMLDivElement>(null);
-  const previousDrawZonesRef = useRef<DrawZoneSnapshot | null>(null);
-  const previousHandPositionsRef = useRef<Map<string, HandCardPosition>>(
-    new Map(),
-  );
-  const handReflowAnimationsRef = useRef<Map<string, Animation>>(new Map());
-  const drawTimersRef = useRef<number[]>([]);
-  const drawingUidDeadlinesRef = useRef<Map<string, number>>(new Map());
   const {
     flights: actionFlights,
     hiddenUids: hiddenActionUids,
     hiddenKinds: hiddenActionKinds,
     arrivedUids: arrivedActionUids,
     captureActionRects,
-  } = useCardActionAnimations(game, seat);
+  } = useCardActionAnimations(game, seat, replayMode);
+  const {
+    drawFlights,
+    drawAnimating,
+    deferredLogIds,
+    sortedHand,
+    mulliganVisualHand,
+    visualHands,
+    pendingDrawUids,
+    drawDuration,
+  } = useDrawAnimations({
+    game,
+    seat,
+    spectator,
+    replayMode,
+    beforeReplayStep: replay?.beforeStep,
+    captureActionRects,
+  });
+  const onMotionChange = replay?.onMotionChange;
+  const animating = Boolean(
+    drawAnimating ||
+      actionFlights.length ||
+      arrivedActionUids.size ||
+      stateChangeEffects.length ||
+      combatEffects.length ||
+      oshiSkillEffects.length ||
+      resolutionEffects.length,
+  );
+  useLayoutEffect(() => {
+    onMotionChange?.(animating);
+  }, [onMotionChange, animating]);
   const actionClassFor = (uid: string) =>
     hiddenActionUids.has(uid)
       ? `card-action-pending card-action-${hiddenActionKinds.get(uid) ?? "move"}`
       : arrivedActionUids.has(uid)
         ? "card-action-arrived"
         : undefined;
+  const inspectReplayHandCard = (uid: string) => {
+    setSelection(null);
+    setInspectedCard({
+      uid,
+      cardId: game.uidToCard[uid],
+      artworkKey: game.uidToArtwork[uid],
+      attachedCardIds: [],
+    });
+  };
   const openCardPreview = (
     cardId: string,
     attachedCardIds: string[] = [],
@@ -294,50 +315,18 @@ export function GameScreen({
 
   const opp: PlayerId = seat === 0 ? 1 : 0;
   const me = game.players[seat];
-  const displayedHand = mulliganVisualHand?.uids ?? me.hand;
-  const sortedHand = useMemo(
-    () =>
-      spectator
-        ? []
-        : mulliganVisualHand?.uids.some(isPrivateDrawUid)
-          ? [...displayedHand]
-          : sortHandForDisplay(displayedHand, game.uidToCard),
-    [spectator, displayedHand, game.uidToCard, mulliganVisualHand],
-  );
-  const drawMotionEnabled =
-    typeof window !== "undefined" &&
-    !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const previousDrawZones = previousDrawZonesRef.current;
-  const newlyDrawn =
-    drawMotionEnabled && previousDrawZones
-      ? drawnCardsSince(previousDrawZones, game)
-      : [];
-  const newlyReturnedHand = previousDrawZones
-    ? returnedHandsSince(previousDrawZones, newlyDrawn)
-    : [];
   const { effects: gameFlowEffects, resultPending } = useGameFlowAnimations(
     game,
     seat,
-    game.phase === "finished"
-      ? drawAnimationDuration(newlyDrawn, newlyReturnedHand)
-      : 0,
+    game.phase === "finished" ? drawDuration : 0,
   );
   const resultRef = useRef<HTMLDivElement>(null);
   useModalFocus(resultRef, {
-    active: game.phase === "finished" && !resultPending,
+    active: game.phase === "finished" && !resultPending && !replayMode,
   });
-  const pendingDrawUids = new Set(drawingUids);
-  for (const uid of mulliganVisualHand?.hiddenUids ?? [])
-    pendingDrawUids.add(uid);
-  const enteringDrawUids = new Set<string>();
-  if (drawMotionEnabled)
-    for (const { player, uid } of newlyDrawn)
-      if (!spectator && player === seat) {
-        pendingDrawUids.add(uid);
-        enteringDrawUids.add(uid);
-      }
-  const handLayoutKey = sortedHand.join("|");
-  const visibleGameLog = game.log.filter((log) => !deferredLogIds.has(log.id));
+  const visibleGameLog = deferredLogIds.size
+    ? game.log.filter((log) => !deferredLogIds.has(log.id))
+    : game.log;
   const latestLogId = visibleGameLog.at(-1)?.id ?? 0;
   const prompt: Prompt | undefined = game.prompts[0];
   // 観戦時はプロンプトを自分のものとして扱わない (操作UIも演出タイマーの解決も
@@ -346,6 +335,7 @@ export function GameScreen({
     !spectator && prompt && prompt.player === seat ? prompt : undefined;
   const effectPromptKey = myPrompt ? JSON.stringify(myPrompt) : null;
   const inspectingDuringResolution =
+    !replayMode &&
     !!prompt &&
     [
       "triggerAbilityChoice",
@@ -392,6 +382,7 @@ export function GameScreen({
       "mulliganPenalty",
       "effectArchiveHand",
     ].includes(myPrompt.type);
+  const hasPendingChoice = !!myPrompt || selectingStack;
   const targetStackIds = selectableStackIds(game, seat, {
     art: artMode,
     baton: batonMode,
@@ -403,9 +394,10 @@ export function GameScreen({
     return !!stack && !stack.faceDown && targetStackIds.has(stack.id);
   };
 
+  const liveSelection = replayMode ? null : selection;
   useEffect(() => {
     setInspectedCard(null);
-  }, [selection, selectingStack, selectingHand, game.rev]);
+  }, [liveSelection, selectingStack, selectingHand, game.rev]);
 
   useEffect(() => {
     if (selectingStack || myPrompt) {
@@ -413,9 +405,17 @@ export function GameScreen({
     }
   }, [selectingStack, myPrompt]);
   useEffect(() => {
-    if (!isMain) setHandTargetMode(null);
+    if (!isMain || (handTargetMode && !me.hand.includes(handTargetMode.uid)))
+      setHandTargetMode(null);
     if (!isPerf) setArtMode(null);
-  }, [isMain, isPerf]);
+  }, [isMain, isPerf, handTargetMode, me.hand]);
+  useEffect(() => {
+    if (
+      drag?.kind === "hand" &&
+      (!me.hand.includes(drag.uid) || !game.uidToCard[drag.uid])
+    )
+      cardDrag.cancel();
+  }, [drag, me.hand, game.uidToCard]);
 
   // 成功して次の状態へ進んだ時だけ選択を破棄する。サーバー拒否で同じrev・
   // 同じプロンプトが戻った場合は、選び直しにならないよう保持する。
@@ -446,468 +446,7 @@ export function GameScreen({
   }, [hiddenPickPromptKey, pickPromptKey]);
   useEffect(() => {
     logRef.current?.scrollTo(0, logRef.current.scrollHeight);
-  }, [latestLogId]);
-
-  useLayoutEffect(() => {
-    const previous = previousDrawZonesRef.current;
-    previousDrawZonesRef.current = drawZoneSnapshot(game);
-    if (!previous || !drawMotionEnabled) return;
-
-    const drawn = drawnCardsSince(previous, game);
-    if (drawn.length === 0) return;
-
-    const returnedHand = returnedHandsSince(previous, drawn);
-    const handReturnLead = mulliganHandReturnLead(returnedHand);
-    // 手札は表示順に並べて描いている。戻していくカードも、直前まで自分が
-    // 置かれていたスロットから飛ばすため同じ並びへそろえる。
-    const handReturnSlots = new Map<string, number>();
-    const ownReturnCardIds: Record<string, string> = {};
-    const ownReturnUids: string[] = [];
-    for (const { player, uid, cardId } of returnedHand) {
-      if (spectator || player !== seat) continue;
-      if (cardId === undefined) {
-        ownReturnUids.length = 0;
-        break;
-      }
-      ownReturnCardIds[uid] = cardId;
-      ownReturnUids.push(uid);
-    }
-    sortHandForDisplay(ownReturnUids, ownReturnCardIds).forEach((uid, slot) =>
-      handReturnSlots.set(uid, slot),
-    );
-
-    const mulliganBatches = mulliganDrawBatches(drawn);
-    const ownMulliganBatches = mulliganBatches.filter(
-      ({ player }) => !spectator && player === seat,
-    );
-    const sortedBatchHands = new Map(
-      ownMulliganBatches.map((batch) => [
-        batch.batchIndex,
-        batch.uids.some(isPrivateDrawUid)
-          ? batch.uids
-          : sortHandForDisplay(batch.uids, game.uidToCard),
-      ]),
-    );
-
-    const handCards = document.querySelector<HTMLElement>(".hand-cards");
-    const ownDraws = drawn.filter(({ player }) => player === seat);
-    const lastOwnDraw = ownDraws.at(-1);
-    const lastOwnDrawCard = lastOwnDraw
-      ? document.querySelector<HTMLElement>(
-          `[data-hand-uid="${lastOwnDraw.uid}"]`,
-        )
-      : null;
-    if (handCards && lastOwnDrawCard)
-      scrollHandCardIntoView(handCards, lastOwnDrawCard);
-    const handSlotRects = handCards
-      ? Array.from(
-          handCards.querySelectorAll<HTMLElement>("[data-hand-uid]"),
-          (element) => element.getBoundingClientRect(),
-        )
-      : [];
-
-    const deckElement = (player: PlayerId) =>
-      document.querySelector<HTMLElement>(
-        `[data-player="${player}"] [data-zone="deck"]`,
-      );
-    const handSlotRect = (index: number) =>
-      handSlotRects.length === 0
-        ? undefined
-        : handSlotRects[Math.min(index, handSlotRects.length - 1)];
-
-    // 引き直し前から持っていた手札を、最初のドローより先に山札へ戻す。
-    // 戻した後の状態にはカードが残らないため、座標は同数の現手札スロットを使う。
-    const handReturnFlights = returnedHand.flatMap<DrawFlight>(
-      ({ player, uid, cardId, artworkKey, cardIndex }, index) => {
-        const source = deckElement(player);
-        if (!source) return [];
-
-        const own = !spectator && player === seat;
-        const slotIndex = handReturnSlots.get(uid) ?? cardIndex;
-        const geometry = deckFlightGeometry(
-          source.getBoundingClientRect(),
-          source.closest<HTMLElement>(".board")?.getBoundingClientRect(),
-          own ? handSlotRect(slotIndex) : undefined,
-          own,
-        );
-        const delay = slotIndex * MULLIGAN_RETURN_STAGGER_MS;
-        return [
-          {
-            id: `${game.rev}-${player}-${uid}-${index}-hand-return`,
-            kind: "handReturn",
-            uid,
-            cardId: own ? cardId : undefined,
-            artworkKey: own ? artworkKey : undefined,
-            player,
-            own,
-            redraw: true,
-            batchIndex: -1,
-            startX: geometry.handX,
-            startY: geometry.handY,
-            controlX:
-              geometry.handX +
-              (geometry.deckX - geometry.handX) * 0.48 +
-              (own ? 18 : -18),
-            controlY: geometry.controlY,
-            endX: geometry.deckX,
-            endY: geometry.deckY,
-            width: geometry.width,
-            height: geometry.height,
-            duration: MULLIGAN_RETURN_DURATION_MS,
-            delay,
-            removeDelay:
-              delay +
-              MULLIGAN_RETURN_DURATION_MS +
-              DRAW_FLIGHT_REMOVE_BUFFER_MS,
-            holdAtDestination: false,
-          },
-        ];
-      },
-    );
-
-    const batchFlights = drawn.flatMap<DrawFlight>(
-      ({ player, uid, batchIndex, cardIndex, redraw }, index) => {
-        const source = deckElement(player);
-        if (!source) return [];
-
-        const own = !spectator && player === seat;
-        const finalRedrawBatch =
-          redraw &&
-          !drawn.some(
-            (card) =>
-              card.redraw &&
-              card.player === player &&
-              card.batchIndex > batchIndex,
-          );
-        const sortedBatchHand = sortedBatchHands.get(batchIndex);
-        const currentHandIndex = redraw
-          ? (sortedBatchHand?.indexOf(uid) ?? -1)
-          : sortedHand.indexOf(uid);
-        const targetSlotIndex =
-          currentHandIndex >= 0 ? currentHandIndex : cardIndex;
-        const batchStart =
-          handReturnLead + batchIndex * MULLIGAN_BATCH_INTERVAL_MS;
-        const delay = batchStart + cardIndex * DRAW_CARD_STAGGER_MS;
-        const handCard =
-          own && !redraw
-            ? document.querySelector<HTMLElement>(`[data-hand-uid="${uid}"]`)
-            : null;
-        const {
-          deckX: startX,
-          deckY: startY,
-          handX: endX,
-          handY: endY,
-          controlY,
-          width,
-          height,
-        } = deckFlightGeometry(
-          source.getBoundingClientRect(),
-          source.closest<HTMLElement>(".board")?.getBoundingClientRect(),
-          handCard?.getBoundingClientRect() ??
-            (own ? handSlotRects[targetSlotIndex] : undefined),
-          own,
-        );
-        const controlX = startX + (endX - startX) * 0.52 + (own ? -18 : 18);
-
-        const drawFlight: DrawFlight = {
-          id: `${game.rev}-${batchIndex}-${player}-${uid}-${index}-draw`,
-          kind: "draw",
-          uid,
-          cardId: drawAnimationCardId(game.uidToCard, uid),
-          artworkKey: drawAnimationArtworkKey(game.uidToArtwork, uid),
-          player,
-          own,
-          redraw,
-          batchIndex,
-          startX,
-          startY,
-          controlX,
-          controlY,
-          endX,
-          endY,
-          width,
-          height,
-          duration: DRAW_FLIGHT_DURATION,
-          delay,
-          removeDelay:
-            DRAW_FLIGHT_DURATION + delay + DRAW_FLIGHT_REMOVE_BUFFER_MS,
-          holdAtDestination: false,
-        };
-        if (!redraw || finalRedrawBatch) return [drawFlight];
-
-        const returnDelay =
-          batchStart +
-          MULLIGAN_RETURN_START_MS +
-          cardIndex * MULLIGAN_RETURN_STAGGER_MS;
-        const returnControlX = endX + (startX - endX) * 0.48 + (own ? 18 : -18);
-        return [
-          drawFlight,
-          {
-            id: `${game.rev}-${batchIndex}-${player}-${uid}-${index}-return`,
-            kind: "return",
-            uid,
-            cardId: drawAnimationCardId(game.uidToCard, uid),
-            artworkKey: drawAnimationArtworkKey(game.uidToArtwork, uid),
-            player,
-            own,
-            redraw,
-            batchIndex,
-            startX: endX,
-            startY: endY,
-            controlX: returnControlX,
-            controlY,
-            endX: startX,
-            endY: startY,
-            width,
-            height,
-            duration: MULLIGAN_RETURN_DURATION_MS,
-            delay: returnDelay,
-            removeDelay:
-              returnDelay +
-              MULLIGAN_RETURN_DURATION_MS +
-              DRAW_FLIGHT_REMOVE_BUFFER_MS,
-            holdAtDestination: false,
-          },
-        ];
-      },
-    );
-    const flights = [...handReturnFlights, ...batchFlights];
-    if (flights.length === 0) {
-      // 前回状態から導出した一時的な非表示を解除するため再描画する。
-      setDrawingUids((current) => new Set(current));
-      return;
-    }
-
-    // 戻す演出の間、手札は空になっている。飛んでいるカードと二重に見せない。
-    if (handReturnLead > 0 && ownMulliganBatches.length > 0)
-      setMulliganVisualHand({
-        rev: game.rev,
-        batchIndex: HAND_RETURN_BATCH_INDEX,
-        uids: [],
-        hiddenUids: new Set(),
-      });
-
-    for (const batch of ownMulliganBatches) {
-      const sortedUids = sortedBatchHands.get(batch.batchIndex) ?? batch.uids;
-      const showBatch = () =>
-        setMulliganVisualHand({
-          rev: game.rev,
-          batchIndex: batch.batchIndex,
-          uids: sortedUids,
-          hiddenUids: new Set(sortedUids),
-        });
-      const delay =
-        handReturnLead + batch.batchIndex * MULLIGAN_BATCH_INTERVAL_MS;
-      if (delay === 0) showBatch();
-      else {
-        const timer = window.setTimeout(() => {
-          drawTimersRef.current = drawTimersRef.current.filter(
-            (current) => current !== timer,
-          );
-          showBatch();
-        }, delay);
-        drawTimersRef.current.push(timer);
-      }
-    }
-
-    const finalOwnBatch = ownMulliganBatches.at(-1);
-    if (finalOwnBatch) {
-      const clearDelay =
-        handReturnLead +
-        finalOwnBatch.batchIndex * MULLIGAN_BATCH_INTERVAL_MS +
-        MULLIGAN_RETURN_START_MS;
-      const timer = window.setTimeout(() => {
-        drawTimersRef.current = drawTimersRef.current.filter(
-          (current) => current !== timer,
-        );
-        setMulliganVisualHand((current) =>
-          current?.rev === game.rev &&
-          current.batchIndex === finalOwnBatch.batchIndex
-            ? null
-            : current,
-        );
-      }, clearDelay);
-      drawTimersRef.current.push(timer);
-    }
-
-    const logRevealSchedule = new Map<number, number>();
-    const redrawLogIds = new Set<number>();
-    for (const batch of mulliganBatches) {
-      if (batch.logId === undefined) continue;
-      redrawLogIds.add(batch.logId);
-      const delay =
-        handReturnLead + batch.batchIndex * MULLIGAN_BATCH_INTERVAL_MS;
-      if (delay > 0) logRevealSchedule.set(batch.logId, delay);
-    }
-    const sequenceEnd = drawAnimationDuration(drawn, returnedHand);
-    for (const entry of game.log)
-      if (
-        entry.id > previous.lastLogId &&
-        !redrawLogIds.has(entry.id) &&
-        sequenceEnd > 0
-      )
-        logRevealSchedule.set(entry.id, sequenceEnd);
-    if (logRevealSchedule.size > 0) {
-      setDeferredLogIds((current) => {
-        const next = new Set(current);
-        for (const logId of logRevealSchedule.keys()) next.add(logId);
-        return next;
-      });
-      for (const [logId, delay] of logRevealSchedule) {
-        const timer = window.setTimeout(() => {
-          drawTimersRef.current = drawTimersRef.current.filter(
-            (current) => current !== timer,
-          );
-          setDeferredLogIds((current) => {
-            const next = new Set(current);
-            next.delete(logId);
-            return next;
-          });
-        }, delay);
-        drawTimersRef.current.push(timer);
-      }
-    }
-
-    setDrawFlights((current) => [...current, ...flights]);
-    setDrawingUids((current) => {
-      const next = new Set(current);
-      for (const flight of flights)
-        if (flight.own && !flight.redraw) next.add(flight.uid);
-      return next;
-    });
-
-    const now = Date.now();
-    for (const flight of flights) {
-      if (!flight.own || flight.redraw) continue;
-      const deadline = now + flight.removeDelay;
-      const currentDeadline =
-        drawingUidDeadlinesRef.current.get(flight.uid) ?? 0;
-      drawingUidDeadlinesRef.current.set(
-        flight.uid,
-        Math.max(currentDeadline, deadline),
-      );
-    }
-
-    for (const flight of flights) {
-      const deadline = now + flight.removeDelay;
-      const timer = window.setTimeout(() => {
-        drawTimersRef.current = drawTimersRef.current.filter(
-          (current) => current !== timer,
-        );
-        setDrawFlights((current) =>
-          current.filter((item) => item.id !== flight.id),
-        );
-        if (flight.own && flight.redraw && flight.kind === "draw")
-          setMulliganVisualHand((current) => {
-            if (
-              !current ||
-              current.rev !== game.rev ||
-              current.batchIndex !== flight.batchIndex
-            )
-              return current;
-            const hiddenUids = new Set(current.hiddenUids);
-            hiddenUids.delete(flight.uid);
-            return { ...current, hiddenUids };
-          });
-        if (
-          flight.own &&
-          !flight.redraw &&
-          drawingUidDeadlinesRef.current.get(flight.uid) === deadline
-        ) {
-          drawingUidDeadlinesRef.current.delete(flight.uid);
-          setDrawingUids((current) => {
-            const next = new Set(current);
-            next.delete(flight.uid);
-            return next;
-          });
-        }
-      }, deadline - now);
-      drawTimersRef.current.push(timer);
-
-      if (flight.own && flight.redraw && flight.kind === "return") {
-        const hideTimer = window.setTimeout(() => {
-          drawTimersRef.current = drawTimersRef.current.filter(
-            (current) => current !== hideTimer,
-          );
-          setMulliganVisualHand((current) => {
-            if (
-              !current ||
-              current.rev !== game.rev ||
-              current.batchIndex !== flight.batchIndex
-            )
-              return current;
-            const hiddenUids = new Set(current.hiddenUids);
-            hiddenUids.add(flight.uid);
-            return { ...current, hiddenUids };
-          });
-        }, flight.delay);
-        drawTimersRef.current.push(hideTimer);
-      }
-    }
-  }, [drawMotionEnabled, game.rev, seat]);
-
-  useLayoutEffect(() => {
-    const handCards = document.querySelector<HTMLElement>(".hand-cards");
-    if (!handCards) return;
-
-    const elements = new Map<string, HTMLElement>();
-    const nextPositions = new Map<string, HandCardPosition>();
-    for (const element of handCards.querySelectorAll<HTMLElement>(
-      "[data-hand-uid]",
-    )) {
-      const uid = element.dataset.handUid;
-      if (!uid) continue;
-      elements.set(uid, element);
-      nextPositions.set(uid, {
-        left: element.offsetLeft,
-        top: element.offsetTop,
-      });
-    }
-
-    const previousPositions = previousHandPositionsRef.current;
-    previousHandPositionsRef.current = nextPositions;
-    for (const animation of handReflowAnimationsRef.current.values())
-      animation.cancel();
-    handReflowAnimationsRef.current.clear();
-    if (!drawMotionEnabled || previousPositions.size === 0) return;
-
-    const animateDrawEntry = enteringDrawUids.size > 0;
-    for (const [uid, next] of nextPositions) {
-      const previous = previousPositions.get(uid);
-      const element = elements.get(uid);
-      if (!previous || !element) continue;
-      const deltaX = previous.left - next.left;
-      const deltaY = previous.top - next.top;
-      if (Math.abs(deltaX) < 0.5 && Math.abs(deltaY) < 0.5) continue;
-
-      const animation = element.animate(
-        [
-          { transform: `translate3d(${deltaX}px, ${deltaY}px, 0)` },
-          { transform: "translate3d(0, 0, 0)" },
-        ],
-        {
-          duration: animateDrawEntry
-            ? HAND_DRAW_REFLOW_DURATION
-            : HAND_REFLOW_DURATION,
-          delay: animateDrawEntry ? HAND_DRAW_REFLOW_DELAY : 0,
-          easing: "cubic-bezier(0.22, 0.82, 0.26, 1)",
-          fill: animateDrawEntry ? "backwards" : "none",
-        },
-      );
-      handReflowAnimationsRef.current.set(uid, animation);
-    }
-  }, [drawMotionEnabled, handLayoutKey]);
-
-  useEffect(
-    () => () => {
-      for (const timer of drawTimersRef.current) window.clearTimeout(timer);
-      drawingUidDeadlinesRef.current.clear();
-      for (const animation of handReflowAnimationsRef.current.values())
-        animation.cancel();
-      handReflowAnimationsRef.current.clear();
-    },
-    [],
-  );
+  }, [latestLogId, logOpen]);
 
   useEffect(() => {
     if (!error) return;
@@ -965,7 +504,7 @@ export function GameScreen({
       animationDelayRef.current = null;
       return;
     }
-    // 待機対象の演出 (サイコロ or 発動バナー) をログIDで特定する。
+    // 待機対象の演出を公開ログのIDで特定する。
     // 推しスキル演出は別レイヤーのため一致せず、durationのみで待つ
     const matchedFx = resolutionEffects.find((effect) =>
       effect.logIds.includes(myPrompt.animationLogId),
@@ -983,7 +522,7 @@ export function GameScreen({
         logId: myPrompt.animationLogId,
         deadline:
           matchedFx?.endsAt ??
-          Date.now() + (reducedMotion ? 0 : myPrompt.duration),
+          resolutionClock.now() + (reducedMotion ? 0 : myPrompt.duration),
         informed: !!matchedFx,
       };
       animationDelayRef.current = entry;
@@ -992,15 +531,13 @@ export function GameScreen({
     // まだ同じ待機が残っていれば終了通知を送れるようにする。
     if (entry.submittedGame === game) return;
     // 演出要素の追加・削除による再実行では残り時間で張り直す (待機の二重加算防止)
-    const remaining = Math.max(0, entry.deadline - Date.now());
-    const timer = window.setTimeout(() => {
+    return resolutionClock.after(() => {
       if (entry !== animationDelayRef.current || entry.submittedGame === game)
         return;
       entry.submittedGame = game;
       dispatch({ type: "resolveAnimationDelay" });
-    }, remaining);
-    return () => window.clearTimeout(timer);
-  }, [game.rev, myPrompt, resolutionEffects, seat]);
+    }, entry.deadline - resolutionClock.now());
+  }, [game.rev, myPrompt, resolutionEffects, resolutionClock, seat]);
 
   useEffect(() => {
     if (!myPrompt || myPrompt.type !== "liveStart") return;
@@ -1028,12 +565,25 @@ export function GameScreen({
 
   // ---------------- ドロップ判定 ----------------
 
-  /** 自分のスタックへのドロップが有効か */
-  const canDropOnOwnStack = (p: DragPayload, pos: StagePosition): boolean => {
+  /** 指定プレイヤーのスタックへのドロップが有効か */
+  const canDropOnStackFor = (
+    targetPlayer: PlayerId,
+    p: DragPayload,
+    pos: StagePosition,
+  ): boolean => {
     if (p.kind === "cheer")
-      return !!myPrompt && myPrompt.type === "cheerAssign";
+      return (
+        !!myPrompt &&
+        myPrompt.type === "cheerAssign" &&
+        (myPrompt.targetPlayer ?? seat) === targetPlayer &&
+        canSelectStack(targetPlayer, pos)
+      );
+    if (targetPlayer !== seat) return false;
     if (p.kind === "hand") {
-      const c = getCard(game.uidToCard[p.uid]);
+      if (!me.hand.includes(p.uid)) return false;
+      const cardId = game.uidToCard[p.uid];
+      if (!cardId) return false;
+      const c = getCard(cardId);
       if (c.cardType === "holomen")
         return isMain && E.canBloom(game, p.uid, pos).ok;
       if (c.cardType === "support")
@@ -1054,7 +604,11 @@ export function GameScreen({
     if (p.kind === "cheer") {
       dispatch({ type: "resolveCheerAssign", pos });
     } else if (p.kind === "hand") {
-      const c = getCard(game.uidToCard[p.uid]);
+      setHandTargetMode(null);
+      if (!me.hand.includes(p.uid)) return;
+      const cardId = game.uidToCard[p.uid];
+      if (!cardId) return;
+      const c = getCard(cardId);
       if (c.cardType === "holomen")
         dispatch({ type: "bloom", handUid: p.uid, pos });
       else if (c.cardType === "support")
@@ -1070,13 +624,16 @@ export function GameScreen({
 
   /** 自分の盤面背景へのドロップ = スタッフ/アイテム/イベントの使用 */
   const canDropOnBoard = (p: DragPayload): boolean => {
-    if (p.kind !== "hand" || !isMain) return false;
-    const c = getCard(game.uidToCard[p.uid]);
+    if (p.kind !== "hand" || !isMain || !me.hand.includes(p.uid)) return false;
+    const cardId = game.uidToCard[p.uid];
+    if (!cardId) return false;
+    const c = getCard(cardId);
     return (
       c.cardType === "support" &&
       (c.supportType === "スタッフ" ||
         c.supportType === "アイテム" ||
-        c.supportType === "イベント")
+        c.supportType === "イベント") &&
+      E.canPlaySupport(game, p.uid).ok
     );
   };
 
@@ -1118,8 +675,12 @@ export function GameScreen({
     if (slot === "backArea")
       return (
         p.kind === "hand" &&
+        me.hand.includes(p.uid) &&
+        E.stageCount(me) < 6 &&
         (() => {
-          const c = getCard(game.uidToCard[p.uid]);
+          const cardId = game.uidToCard[p.uid];
+          if (!cardId) return false;
+          const c = getCard(cardId);
           return (
             c.cardType === "holomen" &&
             (c.bloomLevel === "Debut" || c.bloomLevel === "Spot") &&
@@ -1131,23 +692,31 @@ export function GameScreen({
       if (p.kind === "hand")
         return (
           myPrompt?.type === "placeCenter" &&
+          me.hand.includes(p.uid) &&
           (() => {
-            const c = getCard(game.uidToCard[p.uid]);
+            const cardId = game.uidToCard[p.uid];
+            if (!cardId) return false;
+            const c = getCard(cardId);
             return c.cardType === "holomen" && c.bloomLevel === "Debut";
           })()
         );
       if (p.kind === "stack" && typeof p.pos !== "string")
-        return myPrompt?.type === "chooseCenter";
+        return myPrompt?.type === "chooseCenter" && canSelectStack(seat, p.pos);
       return false;
     }
-    if (slot === "collab")
+    if (slot === "collab") {
+      if (p.kind !== "stack" || typeof p.pos === "string") return false;
+      const st = me.back[p.pos.back];
       return (
-        p.kind === "stack" &&
-        typeof p.pos !== "string" &&
+        !!st &&
         isMain &&
         !me.collab &&
-        !me.usedCollabThisTurn
+        !me.usedCollabThisTurn &&
+        !st.resting &&
+        !E.hasNoSwitch(game, st) &&
+        me.deck.length > 0
       );
+    }
     return false;
   };
 
@@ -1168,11 +737,14 @@ export function GameScreen({
         "[data-drop-pos], [data-drop-slot], [data-drop-board]",
       );
       if (!target) return;
-      const ownTarget = target.getAttribute("data-drop-player") === `${seat}`;
+      const rawPlayer = target.getAttribute("data-drop-player");
+      const targetPlayer: PlayerId | null =
+        rawPlayer === "0" ? 0 : rawPlayer === "1" ? 1 : null;
+      const ownTarget = targetPlayer === seat;
       const rawPos = target.getAttribute("data-drop-pos");
-      if (rawPos !== null && ownTarget) {
+      if (rawPos !== null && targetPlayer !== null) {
         const pos = parseDropPos(rawPos);
-        if (canDropOnOwnStack(payload, pos)) {
+        if (canDropOnStackFor(targetPlayer, payload, pos)) {
           dropOnStack(payload, pos);
           return;
         }
@@ -1203,6 +775,7 @@ export function GameScreen({
   // ---------------- クリック ----------------
 
   const onStackClick = (player: PlayerId, pos: StagePosition) => {
+    setInspectedCard(null);
     const stack = E.getStack(game.players[player], pos);
     if (stack?.faceDown) {
       setSelection(null);
@@ -1212,18 +785,18 @@ export function GameScreen({
       openCardPreview(
         game.uidToCard[stack.cards[0]],
         stack.supports.map((uid) => game.uidToCard[uid]),
-        game.uidToArtwork?.[stack.cards[0]],
-        stack.supports.map((uid) => game.uidToArtwork?.[uid]),
+        game.uidToArtwork[stack.cards[0]],
+        stack.supports.map((uid) => game.uidToArtwork[uid]),
       );
       return;
     }
-    if ((selectingStack && !canSelectStack(player, pos)) || selectingHand) {
+    if (hasPendingChoice && !canSelectStack(player, pos)) {
       if (stack)
         inspectUnavailableCard(
           game.uidToCard[stack.cards[0]],
           stack.supports.map((uid) => game.uidToCard[uid]),
-          game.uidToArtwork?.[stack.cards[0]],
-          stack.supports.map((uid) => game.uidToArtwork?.[uid]),
+          game.uidToArtwork[stack.cards[0]],
+          stack.supports.map((uid) => game.uidToArtwork[uid]),
         );
       return;
     }
@@ -1316,14 +889,15 @@ export function GameScreen({
   };
 
   const onOshiCardClick = (player: PlayerId) => {
+    setInspectedCard(null);
     if (inspectingDuringResolution) {
       const uid = game.players[player].oshiUid;
-      openCardPreview(game.uidToCard[uid], [], game.uidToArtwork?.[uid]);
+      openCardPreview(game.uidToCard[uid], [], game.uidToArtwork[uid]);
       return;
     }
-    if (selectingStack || selectingHand) {
+    if (hasPendingChoice) {
       const uid = game.players[player].oshiUid;
-      inspectUnavailableCard(game.uidToCard[uid], [], game.uidToArtwork?.[uid]);
+      inspectUnavailableCard(game.uidToCard[uid], [], game.uidToArtwork[uid]);
     } else setSelection({ kind: "oshi", player });
   };
 
@@ -1335,17 +909,13 @@ export function GameScreen({
     if (inspectingDuringResolution) {
       const stack = E.getStack(game.players[player], pos);
       if (stack && !stack.faceDown && stack.supports.includes(uid))
-        openCardPreview(game.uidToCard[uid], [], game.uidToArtwork?.[uid]);
+        openCardPreview(game.uidToCard[uid], [], game.uidToArtwork[uid]);
       return;
     }
-    if ((selectingStack && !canSelectStack(player, pos)) || selectingHand) {
+    if (hasPendingChoice && !canSelectStack(player, pos)) {
       const stack = E.getStack(game.players[player], pos);
       if (stack && !stack.faceDown && stack.supports.includes(uid))
-        inspectUnavailableCard(
-          game.uidToCard[uid],
-          [],
-          game.uidToArtwork?.[uid],
-        );
+        inspectUnavailableCard(game.uidToCard[uid], [], game.uidToArtwork[uid]);
       return;
     }
     // 対象選択・アタッチ・バトンなどの特殊モード中は通常のスタッククリックとして扱う
@@ -1353,21 +923,18 @@ export function GameScreen({
       onStackClick(player, pos);
       return;
     }
+    setInspectedCard(null);
     setSelection({ kind: "support", uid, from: { player, pos } });
   };
 
   const onHandCardClick = (uid: string) => {
-    if (inspectingDuringResolution && me.hand.includes(uid)) {
-      openCardPreview(game.uidToCard[uid], [], game.uidToArtwork?.[uid]);
+    if (!me.hand.includes(uid)) return;
+    if (inspectingDuringResolution) {
+      openCardPreview(game.uidToCard[uid], [], game.uidToArtwork[uid]);
       return;
     }
-    if (selectingHand && !canPreviewHandWhileSelecting(uid)) {
-      if (me.hand.includes(uid))
-        inspectUnavailableCard(
-          game.uidToCard[uid],
-          [],
-          game.uidToArtwork?.[uid],
-        );
+    if (hasPendingChoice && !canSelectHand(uid)) {
+      inspectUnavailableCard(game.uidToCard[uid], [], game.uidToArtwork[uid]);
       return;
     }
     if (myPrompt?.type === "placeCenter") {
@@ -1382,13 +949,6 @@ export function GameScreen({
       myPrompt?.type === "mulliganPenalty" ||
       myPrompt?.type === "effectArchiveHand"
     ) {
-      // 限定コストは選択可能な手札以外を無視
-      if (
-        myPrompt.type === "effectArchiveHand" &&
-        myPrompt.eligible &&
-        !myPrompt.eligible.includes(uid)
-      )
-        return;
       const max =
         myPrompt.type === "mulliganPenalty"
           ? myPrompt.count
@@ -1396,14 +956,10 @@ export function GameScreen({
       setMultiSelect((current) => toggleBoundedSelection(current, uid, max));
       return;
     }
-    if (myPrompt) return;
-    setArtMode(null);
-    setBatonMode(false);
-    setHandTargetMode(null);
     setSelection({ kind: "hand", uid });
   };
 
-  const canPreviewHandWhileSelecting = (uid: string): boolean => {
+  const canSelectHand = (uid: string): boolean => {
     if (!myPrompt || !me.hand.includes(uid)) return false;
     const card = getCard(game.uidToCard[uid]);
     if (myPrompt.type === "placeCenter")
@@ -1411,7 +967,6 @@ export function GameScreen({
     if (myPrompt.type === "placeBack")
       return (
         E.stageCount(me) < 6 &&
-        me.back.length < 5 &&
         card.cardType === "holomen" &&
         (card.bloomLevel === "Debut" || card.bloomLevel === "Spot")
       );
@@ -1587,7 +1142,9 @@ export function GameScreen({
                   ? "効果の発動を確認しています…"
                   : prompt.kind === "oshiSkill" || prompt.kind === "spOshiSkill"
                     ? "推しスキルの発動を確認しています…"
-                    : "サイコロの結果を確認しています…"}
+                    : prompt.kind === "janken"
+                      ? "じゃんけんの結果を確認しています…"
+                      : "サイコロの結果を確認しています…"}
           </span>
         </div>
       );
@@ -1750,7 +1307,7 @@ export function GameScreen({
           <div className="prompt-bar">
             <CheerChip
               cardId={yell.id}
-              artworkKey={game.uidToArtwork?.[prompt.yellUid]}
+              artworkKey={game.uidToArtwork[prompt.yellUid]}
               animationUid={prompt.yellUid}
               onDragPress={(event) =>
                 cardDrag.press(
@@ -1777,18 +1334,10 @@ export function GameScreen({
           </div>
         );
       case "effectTarget": {
-        const labels: Record<string, string> = {
-          special: `特殊ダメージ${(prompt.apply as { dmg?: number }).dmg ?? ""}`,
-          heal: "HP回復",
-          turnArtPlus: "アーツ強化",
-          setHp: "HP変更",
-          bind: "対象の選択",
-          swapCenter: "センターとの交代",
-        };
         return (
           <div className="prompt-bar">
             <span>
-              効果の対象を選んでください ({labels[prompt.apply.t]} / 残り
+              効果の対象を選んでください ({targetEffectLabel(prompt)} / 残り
               {prompt.count - prompt.chosen.length}
               {prompt.damageAllocation ? "回の割り振り" : "体"})
             </span>
@@ -1797,9 +1346,13 @@ export function GameScreen({
       }
       case "effectAttach": {
         const card = getCard(game.uidToCard[prompt.uid]);
+        const label =
+          E.sharedAttachmentPrompts(game, prompt).length > 1
+            ? "選んだサポートを付けるホロメンをタップしてください"
+            : `「${card.name}」を付けるホロメンをタップしてください`;
         return (
           <div className="prompt-bar">
-            <span>「{card.name}」を付けるホロメンをタップしてください</span>
+            <span>{label}</span>
           </div>
         );
       }
@@ -1903,27 +1456,7 @@ export function GameScreen({
             ))}
           </div>
         );
-      case "jankenHand": {
-        const hands = [
-          ["rock", "グー"],
-          ["scissors", "チョキ"],
-          ["paper", "パー"],
-        ] as const;
-        return (
-          <div className="prompt-bar">
-            <span>じゃんけん: 出す手を選んでください</span>
-            {hands.map(([hand, label]) => (
-              <button
-                key={hand}
-                className="primary"
-                onClick={() => dispatch({ type: "resolveJankenHand", hand })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        );
-      }
+      case "jankenHand":
       case "effectPickCard":
         return <div className="prompt-bar idle" />; // 操作案内はモーダル側に表示。行の高さは保つ。
     }
@@ -1969,14 +1502,14 @@ export function GameScreen({
                     <div className="modal-card-visual">
                       <CardView
                         cardId={game.uidToCard[uid]}
-                        artworkKey={game.uidToArtwork?.[uid]}
+                        artworkKey={game.uidToArtwork[uid]}
                         size="md"
                         title={`${getCard(game.uidToCard[uid]).name}の詳細を表示`}
                         onClick={() =>
                           openCardPreview(
                             game.uidToCard[uid],
                             [],
-                            game.uidToArtwork?.[uid],
+                            game.uidToArtwork[uid],
                           )
                         }
                       />
@@ -2032,7 +1565,7 @@ export function GameScreen({
                   <div className="modal-card-visual">
                     <CardView
                       cardId={cardId}
-                      artworkKey={game.uidToArtwork?.[uid]}
+                      artworkKey={game.uidToArtwork[uid]}
                       size="md"
                       selected={batonPayment.selected.has(uid)}
                       onClick={() => toggle(uid)}
@@ -2041,7 +1574,7 @@ export function GameScreen({
                       cardName={card.name}
                       className="modal-card-zoom"
                       onPreview={() =>
-                        openCardPreview(cardId, [], game.uidToArtwork?.[uid])
+                        openCardPreview(cardId, [], game.uidToArtwork[uid])
                       }
                     />
                   </div>
@@ -2079,71 +1612,41 @@ export function GameScreen({
     return (
       <div
         className="db-card-preview"
-        role="presentation"
+        ref={cardPreviewRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${card.name}の詳細表示`}
         onClick={(event) => {
           if (event.target === event.currentTarget) setCardPreview(null);
         }}
       >
-        <div
-          className="db-card-preview-dialog card-preview-dialog-with-details"
-          ref={cardPreviewRef}
-          role="dialog"
-          aria-modal="true"
-          aria-label={`${card.name}の詳細表示`}
+        <CardPreviewContent
+          cardId={cardPreview.cardId}
+          artworkKey={cardPreview.artworkKey}
+          showRarity={false}
+          closeLabel="詳細表示を閉じる"
+          onClose={() => setCardPreview(null)}
         >
-          <div className="card-preview-toolbar">
-            <button
-              type="button"
-              className="db-card-preview-close"
-              aria-label="詳細表示を閉じる"
-              onClick={() => setCardPreview(null)}
-            >
-              <span />
-            </button>
-          </div>
-          <div className="card-preview-scroll">
-            <div className="card-preview-body">
-              <CardView
-                cardId={cardPreview.cardId}
-                artworkKey={cardPreview.artworkKey}
-                size="lg"
-                className="db-card-preview-card"
-              />
-              <div className="card-preview-details">
-                <CardDescription
-                  card={card}
-                  artworkKey={cardPreview.artworkKey}
-                />
-                {cardPreview.attachedCardIds.length > 0 && (
-                  <section className="card-preview-attachments">
-                    <h3>付属カード</h3>
-                    {cardPreview.attachedCardIds.map(
-                      (attachedCardId, index) => {
-                        const attachedCard = getCard(attachedCardId);
-                        return (
-                          <div
-                            className="card-preview-attached"
-                            key={`${attachedCardId}:${index}`}
-                          >
-                            <CardDescription
-                              card={attachedCard}
-                              artworkKey={
-                                cardPreview.attachedArtworkKeys?.[index]
-                              }
-                            />
-                          </div>
-                        );
-                      },
-                    )}
-                  </section>
-                )}
-              </div>
-            </div>
-            <div className="db-card-preview-meta">
-              <span>{cardPreview.cardId}</span>
-            </div>
-          </div>
-        </div>
+          {cardPreview.attachedCardIds.length > 0 && (
+            <section className="card-preview-attachments">
+              <h3>付属カード</h3>
+              {cardPreview.attachedCardIds.map((attachedCardId, index) => {
+                const attachedCard = getCard(attachedCardId);
+                return (
+                  <div
+                    className="card-preview-attached"
+                    key={`${attachedCardId}:${index}`}
+                  >
+                    <CardDescription
+                      card={attachedCard}
+                      artworkKey={cardPreview.attachedArtworkKeys?.[index]}
+                    />
+                  </div>
+                );
+              })}
+            </section>
+          )}
+        </CardPreviewContent>
       </div>
     );
   };
@@ -2154,18 +1657,31 @@ export function GameScreen({
     if (!selection)
       return (
         <div className="detail-empty">
-          カードをクリック (タップ) すると、詳細と操作ボタンが表示されます。
-          <br />
-          ドラッグ&ドロップでも操作できます (スマホは長押しでドラッグ):
-          <ul className="hint-list">
-            <li>手札のホロメン → バックエリア: ステージに出す</li>
-            <li>手札の1st/2nd → ホロメン: Bloom</li>
-            <li>手札のツール/マスコット/ファン → ホロメン: 付ける</li>
-            <li>手札のスタッフ/アイテム/イベント → 自分の盤面: 使用</li>
-            <li>バックホロメン → コラボ枠: コラボ</li>
-            <li>センターホロメン → 交代先のバックホロメン: バトンタッチ</li>
-            <li>センター/コラボ → 相手ホロメン: アーツ攻撃</li>
-          </ul>
+          <span className="detail-card-symbol" aria-hidden="true" />
+          <strong>カードを選ぶと詳細を表示します。</strong>
+          {!replayMode && (
+            <div className="drag-guide">
+              <h3>
+                ドラッグ操作 <small>スマホは長押し</small>
+              </h3>
+              <dl>
+                <dt>登場</dt>
+                <dd>手札のホロメン → バック</dd>
+                <dt>Bloom</dt>
+                <dd>手札の1st・2nd → ホロメン</dd>
+                <dt>付ける</dt>
+                <dd>ツール・マスコット・ファン → ホロメン</dd>
+                <dt>使用</dt>
+                <dd>スタッフ・アイテム・イベント → 自分の場</dd>
+                <dt>コラボ</dt>
+                <dd>バックのホロメン → コラボ枠</dd>
+                <dt>バトンタッチ</dt>
+                <dd>センター → 交代先のバック</dd>
+                <dt>アーツ</dt>
+                <dd>センター・コラボ → 相手のホロメン</dd>
+              </dl>
+            </div>
+          )}
         </div>
       );
     if (selection.kind === "hand") {
@@ -2199,31 +1715,28 @@ export function GameScreen({
               (card.bloomLevel === "1st" || card.bloomLevel === "2nd")
             ? "bloom"
             : null;
-      const targetFailures = targetKind
-        ? handTargetFailures(game, seat, uid, targetKind)
-        : [];
+      const attachFailures =
+        targetKind === "attach" && !spectator && !supportReason
+          ? handTargetFailures(game, seat, uid, "attach")
+          : [];
       const placementReason =
         mainReason ??
-        (E.stageCount(me) >= 6
-          ? "ステージの上限（6人）に達しています"
-          : me.back.length >= 5
-            ? "バックの上限（5人）に達しています"
-            : null);
+        (E.stageCount(me) >= 6 ? "ステージの上限（6人）に達しています" : null);
       return (
         <div>
           <GameCardDetail
             card={card}
-            artworkKey={game.uidToArtwork?.[uid]}
+            artworkKey={game.uidToArtwork[uid]}
             compact={compact}
             onClose={closeSelectedCard}
             onPreview={() =>
-              openCardPreview(cardId, [], game.uidToArtwork?.[uid])
+              openCardPreview(cardId, [], game.uidToArtwork[uid])
             }
           >
             <div>
               <CardDescription
                 card={card}
-                artworkKey={game.uidToArtwork?.[uid]}
+                artworkKey={game.uidToArtwork[uid]}
               />
             </div>
           </GameCardDetail>
@@ -2278,22 +1791,14 @@ export function GameScreen({
               )}
             </div>
           )}
-          {!spectator && targetFailures.length > 0 && !supportReason && (
+          {attachFailures.length > 0 && (
             <section
               className="action-target-reasons"
-              aria-label={
-                targetKind === "attach"
-                  ? "付けられないホロメン"
-                  : "Bloomできないホロメン"
-              }
+              aria-label="付けられないホロメン"
             >
-              <p>
-                {targetKind === "attach"
-                  ? "付けられないホロメン"
-                  : "Bloomできないホロメン"}
-              </p>
+              <p>付けられないホロメン</p>
               <ul>
-                {targetFailures.map(({ stackId, label, reason }) => (
+                {attachFailures.map(({ stackId, label, reason }) => (
                   <li key={stackId}>
                     <span>{label}</span>：{reason}
                   </li>
@@ -2328,20 +1833,20 @@ export function GameScreen({
         <div>
           <GameCardDetail
             card={supportCard}
-            artworkKey={game.uidToArtwork?.[selection.uid]}
+            artworkKey={game.uidToArtwork[selection.uid]}
             compact={compact}
             onClose={closeSelectedCard}
             onPreview={() =>
               openCardPreview(
                 supportCardId,
                 [],
-                game.uidToArtwork?.[selection.uid],
+                game.uidToArtwork[selection.uid],
               )
             }
           >
             <CardDescription
               card={supportCard}
-              artworkKey={game.uidToArtwork?.[selection.uid]}
+              artworkKey={game.uidToArtwork[selection.uid]}
             />
           </GameCardDetail>
           {!spectator &&
@@ -2409,15 +1914,15 @@ export function GameScreen({
       <div>
         <GameCardDetail
           card={card}
-          artworkKey={game.uidToArtwork?.[stack.cards[0]]}
+          artworkKey={game.uidToArtwork[stack.cards[0]]}
           compact={compact}
           onClose={closeSelectedCard}
           onPreview={() =>
             openCardPreview(
               card.id,
               stack.supports.map((uid) => game.uidToCard[uid]),
-              game.uidToArtwork?.[stack.cards[0]],
-              stack.supports.map((uid) => game.uidToArtwork?.[uid]),
+              game.uidToArtwork[stack.cards[0]],
+              stack.supports.map((uid) => game.uidToArtwork[uid]),
             )
           }
           status={
@@ -2452,7 +1957,7 @@ export function GameScreen({
           <div className="card-text">
             <CardDescription
               card={card}
-              artworkKey={game.uidToArtwork?.[stack.cards[0]]}
+              artworkKey={game.uidToArtwork[stack.cards[0]]}
             />
             {!compact && (
               <p className="muted">
@@ -2591,6 +2096,7 @@ export function GameScreen({
   };
 
   const closeSelectedCard = () => {
+    setInspectedCard(null);
     setSelection(null);
     setArtMode(null);
     setHandTargetMode(null);
@@ -2605,7 +2111,8 @@ export function GameScreen({
       <GameCardDetail
         card={getCard(inspectedCard.cardId)}
         artworkKey={inspectedCard.artworkKey}
-        compact={false}
+        compact={compact}
+        onClose={closeSelectedCard}
         onPreview={() =>
           openCardPreview(
             inspectedCard.cardId,
@@ -2642,23 +2149,39 @@ export function GameScreen({
   // 解決中にカードが手札やステージから移動しても、発生元の本文を確認できる。
   const effectCtx = myPrompt && "ctx" in myPrompt ? myPrompt.ctx : undefined;
   const effectUid = effectCtx?.sourceSupportUid ?? effectCtx?.sourceCardUid;
+  const effectOshiUid = effectCtx
+    ? game.players[effectCtx.player].oshiUid
+    : undefined;
   const effectStack =
     effectCtx?.sourceStackId === undefined
       ? null
       : E.findStackById(game, effectCtx.sourceStackId)?.stack;
-  const effectCardId =
-    (effectUid && game.uidToCard[effectUid]) ||
-    effectCtx?.artRef?.cardId ||
-    (effectStack && !effectStack.faceDown
+  const effectStackCardId =
+    effectStack && !effectStack.faceDown
       ? game.uidToCard[effectStack.cards[0]]
-      : undefined);
+      : effectCtx?.sourceStackId !== undefined
+        ? game.lastKnownHolomen?.[effectCtx.sourceStackId]?.cardIds[0]
+        : undefined;
+  const effectFromOshi =
+    !!effectCtx?.originOshiSkill ||
+    (!effectUid &&
+      !effectCtx?.artRef &&
+      effectCtx?.sourceStackId === undefined);
+  const effectCardId = effectFromOshi
+    ? effectOshiUid && game.uidToCard[effectOshiUid]
+    : (effectUid && game.uidToCard[effectUid]) ||
+      effectCtx?.artRef?.cardId ||
+      effectStackCardId;
   const effectArtworkKey =
-    game.uidToArtwork?.[
-      effectUid ??
-        (effectStack && !effectStack.faceDown ? effectStack.cards[0] : "")
+    game.uidToArtwork[
+      effectFromOshi
+        ? (effectOshiUid ?? "")
+        : (effectUid ??
+          (effectStack && !effectStack.faceDown ? effectStack.cards[0] : ""))
     ];
   // 全文パネルは手動でカードを選んだ時だけ開く。演出待ちでは開かない。
-  const mobileDetailContent = !myPrompt && selection ? detailContent : null;
+  const mobileDetailContent =
+    !myPrompt && (selection || inspectedCard) ? detailContent : null;
   const resolvingInfo = !compact
     ? null
     : myPrompt?.type === "reactiveSkill"
@@ -2679,9 +2202,7 @@ export function GameScreen({
   const renderLog = () => (
     <div className="log-panel" ref={logRef} aria-live="polite">
       {visibleGameLog.map((l) => {
-        // 再開した対戦に残る旧形式も、操作主のラベルを付けず区切り表示する。
-        const legacyTurn = /^=== ターン(\d+) \((.*)\) ===$/.exec(l.text);
-        if (l.turnStart || legacyTurn) {
+        if (l.turnStart) {
           return (
             <div
               key={l.id}
@@ -2689,9 +2210,7 @@ export function GameScreen({
               role="heading"
               aria-level={3}
             >
-              {legacyTurn
-                ? `ターン${legacyTurn[1]}（${legacyTurn[2]}）`
-                : l.text}
+              {l.text}
             </div>
           );
         }
@@ -2732,13 +2251,11 @@ export function GameScreen({
             className="resolving-support-card"
             data-resolving-player={player}
             aria-label={`${game.players[player].name}が使用中の${card.name}の詳細を表示`}
-            onClick={() =>
-              openCardPreview(card.id, [], game.uidToArtwork?.[uid])
-            }
+            onClick={() => openCardPreview(card.id, [], game.uidToArtwork[uid])}
           >
             <CardView
               cardId={card.id}
-              artworkKey={game.uidToArtwork?.[uid]}
+              artworkKey={game.uidToArtwork[uid]}
               size="sm"
               animationUid={uid}
               animationZone="resolving"
@@ -2770,18 +2287,27 @@ export function GameScreen({
 
   // ---------------- 描画 ----------------
 
+  const logButton = <button onClick={() => setLogOpen(true)}>ログ</button>;
   return (
     <div
       className={`game-screen${compact ? " game-compact" : ""}${selectingStack ? " selecting-target" : ""}`}
+      onClickCapture={replay?.pause}
+      onKeyDownCapture={replay?.pause}
       onClick={(event) => {
-        if (!selection || selectingStack || myPrompt || batonPayment || drag)
+        if (
+          (!selection && !inspectedCard) ||
+          selectingStack ||
+          myPrompt ||
+          batonPayment ||
+          drag
+        )
           return;
         const target = event.target;
         // カードや操作部品のクリックは、それぞれの選択・実行処理に任せる。
         if (
           target instanceof Element &&
           !target.closest(
-            ".card, .stack-wrap, .mobile-card-panel, .sidebar, button, [role='button'], .overlay, .db-card-preview, .game-log-dialog",
+            ".card, .stack-wrap, .mobile-card-panel, .sidebar, button, [role='button'], .overlay, .db-card-preview, .replay-area-dialog, .game-log-dialog",
           )
         )
           closeSelectedCard();
@@ -2789,52 +2315,107 @@ export function GameScreen({
     >
       <header className="game-header">
         <span className={`turn-label${myTurn ? " my-turn" : ""}`}>
-          ターン{game.turn} ー {game.players[game.turnPlayer].name}
-          {myTurn ? " (あなた)" : ""}
+          <span>
+            ターン{game.turn}
+            {replayMode && compact ? " " : " ー "}
+            {game.players[game.turnPlayer].name}
+            {myTurn ? " (あなた)" : ""}
+          </span>
         </span>
-        <nav className="steps" aria-label="ターン進行">
-          {(
-            ["reset", "draw", "cheer", "main", "performance", "end"] as const
-          ).map((st) => (
-            <span
-              key={st}
-              aria-current={
-                game.step === st && game.phase === "playing"
-                  ? "step"
-                  : undefined
-              }
-              className={`step-chip${game.step === st && game.phase === "playing" ? " active" : ""}`}
-            >
-              {STEP_LABELS[st]}
-            </span>
-          ))}
-        </nav>
-        <div className="header-actions">
-          {compact && (
-            <>
-              <button onClick={() => setLogOpen(true)}>ログ</button>
-              <button
-                aria-expanded={menuOpen}
-                aria-controls="game-mobile-menu"
-                onClick={() => setMenuOpen((open) => !open)}
+        {(!replayMode || !compact) && (
+          <nav className="steps" aria-label="ターン進行">
+            {(
+              ["reset", "draw", "cheer", "main", "performance", "end"] as const
+            ).map((st) => (
+              <span
+                key={st}
+                aria-current={
+                  game.step === st && game.phase === "playing"
+                    ? "step"
+                    : undefined
+                }
+                className={`step-chip${game.step === st && game.phase === "playing" ? " active" : ""}`}
               >
-                メニュー
+                {STEP_LABELS[st]}
+              </span>
+            ))}
+          </nav>
+        )}
+        {onInspectReplayArea && (
+          <div className="replay-context">
+            {game.prompts.map(
+              (prompt, i) =>
+                isReplayChoice(prompt) && (
+                  <button
+                    key={i}
+                    aria-label={`${game.players[prompt.player].name}の選択内容`}
+                    onClick={() =>
+                      onInspectReplayArea({
+                        player: prompt.player,
+                        zone: "choice",
+                        promptIndex: i,
+                      })
+                    }
+                  >
+                    {game.players[prompt.player].name}の選択
+                    {compact ? "" : "内容"}
+                  </button>
+                ),
+            )}
+            {resolvingSupports.map(({ player, uid, card }) => (
+              <button
+                key={uid}
+                aria-label={
+                  compact
+                    ? `${game.players[player].name}の使用中のサポート（${card.name}）`
+                    : undefined
+                }
+                data-resolving-player={player}
+                onClick={() =>
+                  onInspectReplayArea({ player, zone: "resolvingSupports" })
+                }
+              >
+                <CardView
+                  cardId={card.id}
+                  artworkKey={game.uidToArtwork[uid]}
+                  animationUid={uid}
+                  animationZone="resolving"
+                  className={actionClassFor(uid)}
+                  size="sm"
+                />
+                {compact ? "サポート" : "使用中のサポート"}
               </button>
-            </>
-          )}
-          {(!compact || menuOpen) && (
-            <GameMenu
-              compact={compact}
-              setMenuOpen={setMenuOpen}
-              spectator={spectator}
-              game={game}
-              dispatch={dispatch}
-              onExit={onExit}
-              onHome={onHome}
-              exitLabel={exitLabel}
-            />
-          )}
-        </div>
+            ))}
+          </div>
+        )}
+        {!replayMode && (
+          <div className="header-actions">
+            {compact && (
+              <>
+                {logButton}
+                <button
+                  aria-expanded={menuOpen}
+                  aria-controls="game-mobile-menu"
+                  onClick={() => setMenuOpen((open) => !open)}
+                >
+                  メニュー
+                </button>
+              </>
+            )}
+            {(!compact || menuOpen) && (
+              <GameMenu
+                compact={compact}
+                setMenuOpen={setMenuOpen}
+                spectator={spectator}
+                game={game}
+                dispatch={dispatch}
+                onExit={onExit}
+                onHome={onHome}
+                exitLabel={exitLabel}
+              />
+            )}
+          </div>
+        )}
       </header>
 
       <div className="game-body">
@@ -2844,10 +2425,13 @@ export function GameScreen({
             player={opp}
             seat={seat}
             interactive={!spectator}
+            onInspect={onInspectReplayArea}
             hpChangeDelays={hpChangeDelays}
             flipped
             onDragPress={cardDrag.press}
-            canDropOnStack={() => false}
+            canDropOnStack={(pos) =>
+              !!drag && canDropOnStackFor(opp, drag, pos)
+            }
             canDropOnSlot={() => false}
             targeting={selectingStack}
             canSelectStack={canSelectStack}
@@ -2866,11 +2450,12 @@ export function GameScreen({
             player={seat}
             seat={seat}
             interactive={!spectator}
+            onInspect={onInspectReplayArea}
             hpChangeDelays={hpChangeDelays}
             onDragPress={cardDrag.press}
             canDropOnStack={(pos) =>
               drag
-                ? canDropOnOwnStack(drag, pos)
+                ? canDropOnStackFor(seat, drag, pos)
                 : handTargetMode
                   ? canTargetStackInMode(handTargetMode, pos)
                   : false
@@ -2890,7 +2475,13 @@ export function GameScreen({
             actionClassFor={actionClassFor}
           />
         </div>
-        {!compact && <GameSidebar detail={detailContent} log={renderLog()} />}
+        {!compact && (
+          <GameSidebar
+            detail={detailContent}
+            log={renderLog()}
+            sizeMemory={replay?.sidebarSize}
+          />
+        )}
       </div>
 
       <footer className="hand-area">
@@ -2904,10 +2495,74 @@ export function GameScreen({
             {mobileDetailContent}
           </GameDetailPanel>
         )}
-        {compact && resolvingInfo && (
+        {!replayMode && compact && resolvingInfo && (
           <EffectResolutionGuide key={effectPromptKey} info={resolvingInfo} />
         )}
-        {statusBarWithSupport}
+        {!replayMode && statusBarWithSupport}
+        {onInspectReplayArea && (
+          <div className="replay-hands">
+            {([seat, opp] as const).map((pid) => {
+              const visualHand =
+                visualHands[pid]?.rev === game.rev ? visualHands[pid] : null;
+              const hand =
+                visualHand?.uids ??
+                sortHandForDisplay(game.players[pid].hand, game.uidToCard);
+              const name = game.players[pid].name;
+              return (
+                <section
+                  className="replay-hand"
+                  data-replay-hand={pid}
+                  aria-label={`${name}の手札`}
+                  key={pid}
+                >
+                  <button
+                    className="replay-hand-title"
+                    onClick={() =>
+                      onInspectReplayArea({
+                        player: pid,
+                        zone: "hand",
+                        displayedHand: hand,
+                      })
+                    }
+                  >
+                    {name}の手札 <b>{hand.length}</b>
+                  </button>
+                  <div
+                    className="replay-hand-cards"
+                    onClick={(event) => {
+                      if (event.target === event.currentTarget)
+                        onInspectReplayArea({
+                          player: pid,
+                          zone: "hand",
+                          displayedHand: hand,
+                        });
+                    }}
+                  >
+                    {hand.map((uid) => (
+                      <CardView
+                        key={uid}
+                        cardId={game.uidToCard[uid]}
+                        artworkKey={game.uidToArtwork[uid]}
+                        size="sm"
+                        selected={inspectedCard?.uid === uid}
+                        onClick={() => inspectReplayHandCard(uid)}
+                        dataHandUid={uid}
+                        animationUid={uid}
+                        animationZone="hand"
+                        className={
+                          pendingDrawUids.has(uid) ||
+                          visualHand?.hiddenUids.has(uid)
+                            ? "card-draw-pending"
+                            : actionClassFor(uid)
+                        }
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        )}
         {!spectator && (
           <HandArea
             me={me}
@@ -2916,7 +2571,7 @@ export function GameScreen({
             sortedHand={sortedHand}
             mulliganVisualHand={mulliganVisualHand}
             pendingDrawUids={pendingDrawUids}
-            canPreviewHandWhileSelecting={canPreviewHandWhileSelecting}
+            canSelectHand={canSelectHand}
             actionClassFor={actionClassFor}
             selectingHand={selectingHand}
             selection={selection}
@@ -2943,6 +2598,12 @@ export function GameScreen({
 
       {error && <div className="toast">{error}</div>}
       {batonPaymentModal()}
+      <JankenDialog
+        game={game}
+        effects={resolutionEffects}
+        viewer={spectator ? null : seat}
+        onChoose={(hand) => dispatch({ type: "resolveJankenHand", hand })}
+      />
       <EffectPickDialog
         key={
           myPrompt?.type === "effectPickCard"
@@ -2954,7 +2615,7 @@ export function GameScreen({
         myPrompt={myPrompt}
         multiSelect={multiSelect}
         setMultiSelect={setMultiSelect}
-        isPickModalHidden={isPickModalHidden || menuOpen}
+        isPickModalHidden={isPickModalHidden || (compact && menuOpen)}
         setHiddenPickPromptKey={setHiddenPickPromptKey}
         pickPromptKey={pickPromptKey}
         effectCardId={effectCardId}
@@ -2962,6 +2623,18 @@ export function GameScreen({
         openCardPreview={openCardPreview}
         dispatch={dispatch}
       />
+      {replay && replayArea && (
+        <ReplayAreaDialog
+          area={replayArea}
+          game={game}
+          decision={
+            replayArea.zone === "choice"
+              ? replay.choiceAt(replayArea.promptIndex ?? 0)
+              : undefined
+          }
+          onClose={() => setReplayArea(null)}
+        />
+      )}
       {archiveModal()}
       {cardPreviewModal()}
       {compact && effectInfo && (
@@ -2976,22 +2649,25 @@ export function GameScreen({
         </GameLogDialog>
       )}
 
-      {game.phase === "finished" && !resultPending && (
+      {game.phase === "finished" && !resultPending && !replayMode && (
         <div className="overlay">
           <div
-            className="overlay-box"
+            className="overlay-box match-result"
             ref={resultRef}
             role="dialog"
             aria-modal="true"
             aria-label="対戦結果"
           >
             <h2>
+              <small aria-hidden="true">MATCH RESULT</small>
               {game.winner === null
                 ? "引き分け"
                 : game.players[game.winner].name + "の勝利!"}
             </h2>
             <p>{game.winReason}</p>
+            {reviewSaveError && <p role="alert">{reviewSaveError}</p>}
             <div className="overlay-actions">
+              {reviewActions}
               {onRematch && (
                 <button className="primary" onClick={onRematch}>
                   もう一戦

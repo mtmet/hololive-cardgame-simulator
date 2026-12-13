@@ -9,12 +9,10 @@ export type OwnedSimulationState = GameState & {
 /**
  * 探索用の状態コピー。GameState はプレーンなオブジェクト・配列・プリミティブで
  * 構成される。ネイティブの構造化転送より軽く、同じオブジェクトへの参照も保つ。
- * 状態型に他のオブジェクトが加わった場合は structuredClone へ委ねる。
  * どの可変領域も共有しないので、失敗した仮想操作は入力を汚さない。
  */
 export function cloneSimulationState(state: GameState): OwnedSimulationState {
   const seen = new Map<object, unknown>();
-  const needsNativeClone = Symbol();
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
     if (seen.has(value)) return seen.get(value);
@@ -26,7 +24,8 @@ export function cloneSimulationState(state: GameState): OwnedSimulationState {
       return result;
     }
     const proto: unknown = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) throw needsNativeClone;
+    if (proto !== Object.prototype && proto !== null)
+      throw new TypeError("仮想盤面に未対応のオブジェクトが含まれています");
     const result: Record<string, unknown> = {};
     seen.set(value, result);
     for (const key of Object.keys(value)) {
@@ -42,10 +41,5 @@ export function cloneSimulationState(state: GameState): OwnedSimulationState {
     }
     return result;
   };
-  try {
-    return copy(state) as OwnedSimulationState;
-  } catch (error) {
-    if (error !== needsNativeClone) throw error;
-    return structuredClone(state) as OwnedSimulationState;
-  }
+  return copy(state) as OwnedSimulationState;
 }

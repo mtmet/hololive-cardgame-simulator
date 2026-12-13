@@ -2,6 +2,7 @@
 import type { OshiCard, HolomenCard, SupportCard } from "../../data/types";
 import {
   parseEffect,
+  parseSupportEffect,
   parsePlayConditions,
   parseOshiConditional,
 } from "../effects";
@@ -22,6 +23,7 @@ import {
   requireNoPrompt,
   emitAllyPlayed,
   canBloom,
+  canBloomOnto,
   runOps,
   canBatonTouch,
   canPlaySupport,
@@ -38,11 +40,13 @@ import {
   artGateError,
   artTargetError,
   recordArtUse,
+  putInArchive,
   buildArtOps,
   setWinner,
 } from "./resolution";
 import {
   cardOf,
+  allStacks,
   stageCount,
   newStack,
   getStack,
@@ -77,7 +81,6 @@ export function playHolomen(s: GameState, handUid: string): void {
   if (c.bloomLevel !== "Debut" && c.bloomLevel !== "Spot")
     throw new Error("ステージに出せるのはDebutかSpotのホロメンだけです");
   if (stageCount(p) >= 6) throw new Error("ステージには6人までしか出せません");
-  if (p.back.length >= 5) throw new Error("バックポジションが満杯です");
   p.hand = p.hand.filter((u) => u !== handUid);
   const st = newStack(s, handUid, s.turn);
   p.back.push(st);
@@ -261,6 +264,7 @@ export function playSupport(
   requireStep(s, "main");
   requireNoPrompt(s);
   const p = s.players[s.turnPlayer];
+  if (!p.hand.includes(handUid)) throw new Error("手札にないカードです");
   const c = cardOf(s, handUid);
   if (c.cardType !== "support") throw new Error("サポートカードではありません");
   const check = canPlaySupport(s, handUid);
@@ -283,7 +287,7 @@ export function playSupport(
     p.hand = p.hand.filter((u) => u !== handUid);
     if (reliefUid) {
       st.supports = st.supports.filter((u) => u !== reliefUid);
-      p.archive.push(reliefUid);
+      putInArchive(s, p, [reliefUid]);
       log(
         s,
         s.turnPlayer,
@@ -317,7 +321,7 @@ export function playSupport(
       });
       // コストの支払いが中断された場合でも、手札から抜いたカードを宙に浮かせない
       if (s.prompts.length === 0 && !cardIsPlaced(s, handUid))
-        p.archive.push(handUid);
+        putInArchive(s, p, [handUid]);
     } else {
       completePlayedAttach(s, s.turnPlayer, st, handUid, attachPos);
     }
@@ -325,7 +329,7 @@ export function playSupport(
     // コスト支払い (ホロパワー)
     for (const cond of conditions) {
       if (cond.c === "holoPowerCost")
-        p.archive.push(...p.holoPower.splice(0, cond.n));
+        putInArchive(s, p, p.holoPower.splice(0, cond.n), true);
     }
     p.hand = p.hand.filter((u) => u !== handUid);
     (p.resolvingSupports ??= []).push(handUid);
@@ -334,7 +338,7 @@ export function playSupport(
       s.turnPlayer,
       `サポート「${c.name}」(${c.supportType})を使用しました`,
     );
-    const program = parseEffect(rest)!;
+    const program = parseSupportEffect(c.id, rest)!;
     // 使用コスト (ステージのエール・OR形) を効果本体より先に解決する
     const ops: Op[] = [
       ...playCostOps(s, s.turnPlayer, conditions, handUid),
@@ -362,7 +366,9 @@ export function useOshiSkill(s: GameState, sp: boolean): void {
   const adj = oshiSkillAdjustments(s, s.turnPlayer, skill.name);
   const cost: number | "X" =
     skill.cost === "X" ? "X" : Math.max(0, skill.cost + adj.costDelta);
-  if (typeof cost === "number") p.archive.push(...p.holoPower.splice(0, cost));
+  const paidHoloPower =
+    typeof cost === "number" ? p.holoPower.splice(0, cost) : [];
+  putInArchive(s, p, paidHoloPower, true);
   if (sp) {
     p.usedSpOshiSkill = true;
     p.usedSpOshiSkillThisTurn = true;
@@ -392,6 +398,7 @@ export function useOshiSkill(s: GameState, sp: boolean): void {
   // 使用回数の予約と、解決後に起こる「使用した」事象を分ける。
   runOps(s, {
     player: s.turnPlayer,
+    paidHoloPower,
     originOshiSkill: { name: skill.name, sp },
     rest: [
       ...ops,
@@ -413,6 +420,8 @@ export function useGiftAbility(
   requireStep(s, "main");
   const pid = s.turnPlayer;
   if (archiveUid) {
+    if (!s.players[pid].archive.includes(archiveUid))
+      throw new Error("この能力は使用できません");
     const c = cardOf(s, archiveUid);
     const ab = c.cardType === "holomen" ? giftOf(c).archiveBloom : undefined;
     const archiveHolomenCount = s.players[pid].archive.filter(
@@ -420,8 +429,10 @@ export function useGiftAbility(
     ).length;
     if (
       !ab ||
-      !s.players[pid].archive.includes(archiveUid) ||
-      archiveHolomenCount < ab.minArchiveHolomen
+      archiveHolomenCount < ab.minArchiveHolomen ||
+      !allStacks(s.players[pid]).some(
+        ({ stack }) => canBloomOnto(s, archiveUid, stack).ok,
+      )
     )
       throw new Error("この能力は使用できません");
     const label = `ギフト「${(c as HolomenCard).gift?.name ?? "能力"}」`;
@@ -434,6 +445,7 @@ export function useGiftAbility(
     );
     runOps(s, {
       player: pid,
+      sourceCardUid: archiveUid,
       rest: [
         {
           t: "effectBloom",
@@ -547,7 +559,7 @@ export function useArts(
   const artRef = availableArtRefs(s, st)[artIndex];
   if (!artRef) throw new Error("アーツが見つかりません");
   const art = artRef.art;
-  if (!canPayArtCost(s, st, art.cost, art.description))
+  if (!canPayArtCost(s, st, art.cost, art.description, art.name))
     throw new Error("アーツに必要なエールが付いていません");
   const gateError = artGateError(s, s.turnPlayer, st, fromPos, art);
   if (gateError) throw new Error(gateError);
@@ -578,7 +590,6 @@ export function useArts(
     artRef: { cardId: artRef.cardId, index: artRef.index },
     artTargetStackId: target.id,
     artPrimaryTargetStackId: target.id,
-    artIndex,
     artName: art.name,
     artBonus: 0,
     rest: buildArtOps(s, art, target, fromPos),

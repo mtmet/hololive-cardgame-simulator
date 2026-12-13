@@ -7,6 +7,7 @@
   pointer-events: none;
 }
 .draw-fx-flight {
+  --draw-color: 98, 246, 255;
   position: absolute;
   top: 0;
   left: 0;
@@ -26,28 +27,21 @@
   content: "";
   position: absolute;
   z-index: -1;
-  inset: -22px;
-  border: 1px solid rgba(108, 224, 255, 0.72);
-  border-radius: 18px;
+  inset: -10px;
+  border: 1px solid rgba(var(--draw-color), 0.82);
+  border-radius: 12px;
   background: radial-gradient(
     circle,
-    rgba(111, 225, 255, 0.42),
+    rgba(var(--draw-color), 0.42),
     rgba(73, 143, 255, 0.12) 46%,
     transparent 70%
   );
-  box-shadow: 0 0 34px rgba(76, 205, 255, 0.52);
+  box-shadow: 0 0 24px rgba(var(--draw-color), 0.52);
   animation: draw-fx-aura var(--draw-duration, 980ms) ease-out var(--draw-delay)
     both;
 }
-.draw-fx-flight.is-opponent::before {
-  border-color: rgba(255, 117, 190, 0.68);
-  background: radial-gradient(
-    circle,
-    rgba(255, 105, 186, 0.34),
-    rgba(154, 78, 204, 0.12) 46%,
-    transparent 70%
-  );
-  box-shadow: 0 0 34px rgba(249, 95, 180, 0.42);
+.draw-fx-flight.is-opponent {
+  --draw-color: 221, 171, 255;
 }
 .draw-fx-card {
   position: relative;
@@ -88,8 +82,14 @@
   width: 130px;
   height: 3px;
   border-radius: 999px;
-  background: linear-gradient(90deg, transparent, rgba(111, 225, 255, 0.78));
-  filter: blur(1px);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(var(--draw-color), 0.85)
+  );
+  box-shadow:
+    12px 8px 0 -1px rgba(var(--draw-color), 0.5),
+    32px -12px 0 -1px rgba(var(--draw-color), 0.7);
   transform: translateY(-50%);
   animation: draw-fx-streak var(--draw-duration, 980ms) ease var(--draw-delay)
     both;
@@ -98,9 +98,6 @@
   right: auto;
   left: 60%;
   transform: translateY(-50%) rotate(180deg);
-}
-.is-opponent .draw-fx-streak {
-  background: linear-gradient(90deg, transparent, rgba(255, 116, 190, 0.7));
 }
 .draw-fx-label {
   position: absolute;
@@ -116,9 +113,6 @@
   transform: translateX(-50%);
   animation: draw-fx-label var(--draw-duration, 980ms) ease var(--draw-delay)
     both;
-}
-.is-opponent .draw-fx-label {
-  border-color: rgba(255, 157, 210, 0.52);
 }
 @keyframes draw-fx-flight {
   0% {
@@ -140,7 +134,7 @@
       scale(1.04) rotate(-1deg);
   }
   100% {
-    opacity: var(--draw-end-opacity, 0);
+    opacity: 0;
     transform: translate3d(var(--draw-end-x), var(--draw-end-y), 0) scale(1)
       rotate(0);
   }

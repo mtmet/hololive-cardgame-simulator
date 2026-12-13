@@ -1,19 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getCard } from "./data/loader";
 import { applyGameAction, type GameAction } from "./game/actions";
-import { activeSeatOf, planCpuMove } from "./game/ai/driver";
+import { activeSeatOf } from "./game/ai/legalMoves";
 import {
   pickRandomDeck,
   resolveFirstPlayer,
   type TurnOrderChoice,
 } from "./game/ai/setup";
 import { requestAiWorkerPlan } from "./game/ai/workerClient";
-import {
-  mulberry32,
-  type AiLevel,
-  type AiOptions,
-  type PlannedMove,
-} from "./game/ai/types";
+import { AI_LEVELS, type AiLevel, type PlannedMove } from "./game/ai/types";
 import type { AiWorkerRequest } from "./game/ai/workerProtocol";
 import {
   createSavedDeckId,
@@ -38,9 +33,11 @@ import {
   CardImageLoading,
   useImagePreloadGate,
 } from "./ui/cards/CardImagePreload";
-import { GameScreen } from "./ui/board/GameScreen";
+import { LiveGameScreen } from "./ui/board/LiveGameScreen";
+import { startReplay } from "./game/engine/replay";
+import { useCompletedReview } from "./ui/board/useCompletedReview";
 import { useCompactGameLayout } from "./ui/board/useCompactGameLayout";
-import { BackToHome } from "./ui/common/Brand";
+import { BackToHome, Icon } from "./ui/common/Brand";
 import { matchImageUrls } from "./ui/cards/imagePreload";
 
 // ============================================================
@@ -56,22 +53,13 @@ const CPU_NAME = "CPU";
 /** 動きを減らす設定で使う、CPU操作間の目標間隔。 */
 const REDUCED_MOTION_CPU_INTERVAL_MS = 200;
 
-/** 公開する難易度 (上から強い順)。 */
-const LEVELS: { value: AiLevel; label: string; disabled?: boolean }[] = [
-  { value: "master", label: "Master" },
-  { value: "expert", label: "Expert" },
-  { value: "hard", label: "Hard" },
-  { value: "normal", label: "Normal" },
-  { value: "easy", label: "Easy" },
-];
-
-function newAiOptions(
-  level: AiLevel,
-  opponentDeck: DeckList,
-  seed: number,
-): AiOptions {
-  return { level, rng: mulberry32(seed), opponentDeck };
-}
+const LEVEL_LABELS: Record<AiLevel, string> = {
+  master: "Master",
+  expert: "Expert",
+  hard: "Hard",
+  normal: "Normal",
+  easy: "Easy",
+};
 
 function randomAiSeed(): number {
   const seedArray = new Uint32Array(1);
@@ -86,6 +74,7 @@ function createAiWorker(): Worker {
 }
 
 export default function LocalApp() {
+  const history = useCompletedReview();
   const compact = useCompactGameLayout();
   const [savedMatch, setSavedMatch] = useState(() => loadCpuMatch());
   const savedRawRef = useRef(savedMatch.raw);
@@ -100,9 +89,7 @@ export default function LocalApp() {
   } | null>(null);
   const gameRef = useRef<GameState | null>(game);
   gameRef.current = game;
-  const aiRef = useRef<AiOptions | null>(null);
   const aiWorkerRef = useRef<Worker | null>(null);
-  const aiWorkerRecoveryUsedRef = useRef(false);
   const aiMatchIdRef = useRef(0);
   const workerRequestIdRef = useRef(0);
   // 対戦で使う両デッキの画像が揃ってから盤面を出す。
@@ -110,8 +97,7 @@ export default function LocalApp() {
     () => (config ? matchImageUrls([config.playerDeck, config.cpuDeck]) : null),
     [config],
   );
-  const { ready: imagesReady, progress: imageProgress } =
-    useImagePreloadGate(gateUrls);
+  const { ready: imagesReady, ...imageLoading } = useImagePreloadGate(gateUrls);
   const humanView = useMemo(
     () => (game ? gameViewFor(game, HUMAN_SEAT) : null),
     [game],
@@ -193,6 +179,7 @@ export default function LocalApp() {
   };
   const commitGame = (next: GameState) => {
     if (!persistGame(next)) return;
+    history.record(next, HUMAN_SEAT);
     gameRef.current = next;
     setGame(next);
   };
@@ -226,17 +213,10 @@ export default function LocalApp() {
   const configureAi = (cfg: MatchConfig, seed: number) => {
     // CPUから見た相手=人間側のデッキ。デッキリストは既知として探索に使う
     // (山札の順序・手札の中身は知らない)。
-    aiRef.current = newAiOptions(cfg.level, cfg.playerDeck, seed);
-    aiWorkerRef.current?.terminate();
-    aiWorkerRef.current = null;
-    aiWorkerRecoveryUsedRef.current = false;
-    const matchId = ++aiMatchIdRef.current;
-    workerRequestIdRef.current = 0;
-    // 難易度を問わず、CPUの行動計画は常駐Workerで実行する (描画スレッドを空ける)。
+    const matchId = aiMatchIdRef.current + 1;
     let worker: Worker | null = null;
     try {
       worker = createAiWorker();
-      aiWorkerRef.current = worker;
       const request: AiWorkerRequest = {
         type: "configure",
         matchId,
@@ -247,10 +227,17 @@ export default function LocalApp() {
       worker.postMessage(request);
     } catch (error) {
       worker?.terminate();
-      if (aiWorkerRef.current === worker) aiWorkerRef.current = null;
-      // Worker非対応環境では軽量なEasy同期計画へフォールバックする。
-      console.warn("CPU Workerを開始できませんでした", error);
+      const message = "CPU Workerを開始できませんでした。";
+      console.error(message, error);
+      if (gameRef.current) reportError(message);
+      else setSaveError(message);
+      return false;
     }
+    aiWorkerRef.current?.terminate();
+    aiWorkerRef.current = worker;
+    aiMatchIdRef.current = matchId;
+    workerRequestIdRef.current = 0;
+    return true;
   };
 
   const beginMatch = (cfg: MatchConfig, first: PlayerId) => {
@@ -260,7 +247,8 @@ export default function LocalApp() {
       [PLAYER_NAME, CPU_NAME],
       first,
     );
-    configureAi(cfg, seed);
+    if (!configureAi(cfg, seed)) return;
+    startReplay(next);
     setConfig(cfg);
     setActionError(null);
     setSaveNotice(null);
@@ -302,7 +290,7 @@ export default function LocalApp() {
       return;
     }
     const saved = latest.save;
-    configureAi(saved.config, saved.aiSeed);
+    if (!configureAi(saved.config, saved.aiSeed)) return;
     setConfig(saved.config);
     setActionError(null);
     setSaveNotice(null);
@@ -375,20 +363,23 @@ export default function LocalApp() {
   // 計算時間を目標操作間隔から差し引き、残り時間だけ待って適用する。
   // 発火時にrevが変わっていたら破棄。
   useEffect(() => {
-    if (!game) return;
-    const options = aiRef.current;
-    if (!options) return;
+    if (!game || !imagesReady) return;
+    const worker = aiWorkerRef.current;
+    if (!worker) return;
     if (activeSeatOf(game) !== CPU_SEAT) return;
 
-    // Worker計画と、Worker非対応時の軽量同期計画の所要時間を操作間隔から差し引く。
+    // Workerの計算時間を操作間隔から差し引く。
     const planningStartedAt = performance.now();
     const matchId = aiMatchIdRef.current;
     let cancelled = false;
     const ownsMatch = () => !cancelled && aiMatchIdRef.current === matchId;
     let timer: number | null = null;
-    let cancelRecoveryRequest: (() => void) | null = null;
     const schedule = (planned: PlannedMove | null) => {
-      if (!ownsMatch() || !planned) return;
+      if (!ownsMatch()) return;
+      if (!planned) {
+        failPlanning(new Error("CPUの手番に行動計画がありません。"));
+        return;
+      }
       const reducedMotion = window.matchMedia(
         "(prefers-reduced-motion: reduce)",
       ).matches;
@@ -423,102 +414,32 @@ export default function LocalApp() {
       reportError("CPUが行動できません。対戦を中断して再開してください。");
     };
 
-    const worker = aiWorkerRef.current;
-    if (worker) {
-      const requestId = ++workerRequestIdRef.current;
-      const request: AiWorkerRequest = {
-        type: "plan",
-        matchId,
-        requestId,
-        // ログは意思決定に使わず長期戦ほど増えるため、Worker転送から除外する。
-        state: game.log.length === 0 ? game : { ...game, log: [] },
-        seat: CPU_SEAT,
-      };
-      const recoverWithEasyWorker = (workerError: unknown) => {
-        if (!ownsMatch() || aiWorkerRef.current !== worker) return;
-        console.warn(
-          "CPU Workerの計画に失敗したためEasy Workerへ切り替えます",
-          workerError,
-        );
-        if (aiWorkerRef.current === worker) {
-          worker.terminate();
-          aiWorkerRef.current = null;
-        }
-        if (aiWorkerRecoveryUsedRef.current) {
-          failPlanning(workerError);
-          return;
-        }
-        aiWorkerRecoveryUsedRef.current = true;
-        let recoveryWorker: Worker | null = null;
-        try {
-          const recoverySeed = randomAiSeed();
-          const easyWorker = createAiWorker();
-          recoveryWorker = easyWorker;
-          aiWorkerRef.current = easyWorker;
-          easyWorker.postMessage({
-            type: "configure",
-            matchId,
-            level: "easy",
-            seed: recoverySeed,
-            opponentDeck: options.opponentDeck ?? null,
-          } satisfies AiWorkerRequest);
-          const recoveryRequest: AiWorkerRequest = {
-            ...request,
-            requestId: ++workerRequestIdRef.current,
-          };
-          cancelRecoveryRequest = requestAiWorkerPlan(
-            easyWorker,
-            recoveryRequest,
-            {
-              planned: schedule,
-              failed: (recoveryError) => {
-                if (!ownsMatch() || aiWorkerRef.current !== easyWorker) return;
-                if (aiWorkerRef.current === easyWorker) {
-                  easyWorker.terminate();
-                  aiWorkerRef.current = null;
-                }
-                failPlanning(recoveryError);
-              },
-            },
-          );
-        } catch (recoveryError) {
-          recoveryWorker?.terminate();
-          if (aiWorkerRef.current === recoveryWorker)
-            aiWorkerRef.current = null;
-          failPlanning(recoveryError);
-        }
-      };
-      const cancelRequest = requestAiWorkerPlan(worker, request, {
-        planned: schedule,
-        failed: recoverWithEasyWorker,
-      });
-      return () => {
-        cancelled = true;
-        if (timer !== null) window.clearTimeout(timer);
-        cancelRequest();
-        cancelRecoveryRequest?.();
-      };
-    }
-
-    try {
-      schedule(
-        planCpuMove(game, CPU_SEAT, {
-          ...options,
-          level: "easy",
-        }),
-      );
-    } catch (error) {
-      failPlanning(error);
-    }
+    const requestId = ++workerRequestIdRef.current;
+    const request: AiWorkerRequest = {
+      type: "plan",
+      matchId,
+      requestId,
+      // ログは意思決定に使わず長期戦ほど増えるため、Worker転送から除外する。
+      state: { ...game, log: [], replay: undefined },
+      seat: CPU_SEAT,
+    };
+    const cancelRequest = requestAiWorkerPlan(worker, request, {
+      planned: schedule,
+      failed: (error) => {
+        if (!ownsMatch()) return;
+        worker.terminate();
+        aiWorkerRef.current = null;
+        failPlanning(error);
+      },
+    });
     return () => {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
+      cancelRequest();
     };
-  }, [game]);
+  }, [game, imagesReady]);
 
-  const levelLabel =
-    LEVELS.find((l) => l.value === (config?.level ?? "normal"))?.label ??
-    "normal";
+  const levelLabel = LEVEL_LABELS[config?.level ?? "normal"];
   const returnHome = () => {
     if (mayLeave()) window.location.href = window.location.pathname;
   };
@@ -557,12 +478,7 @@ export default function LocalApp() {
                   {savedMatch.save.config.cpuDeck.name}
                 </p>
                 <p>
-                  {
-                    LEVELS.find(
-                      (l) => l.value === savedMatch.save?.config.level,
-                    )?.label
-                  }{" "}
-                  ·{" "}
+                  {LEVEL_LABELS[savedMatch.save.config.level]} ·{" "}
                   {savedMatch.save.game.phase === "setup"
                     ? "対戦準備中"
                     : `ターン ${savedMatch.save.game.turn}`}{" "}
@@ -586,7 +502,7 @@ export default function LocalApp() {
     );
 
   // 画像が揃うまで盤面を出さない (空欄のカードを表示しないため)。
-  if (!imagesReady) return <CardImageLoading progress={imageProgress} />;
+  if (!imagesReady) return <CardImageLoading {...imageLoading} />;
 
   return (
     <>
@@ -603,8 +519,11 @@ export default function LocalApp() {
           </button>
         </div>
       )}
-      <GameScreen
+      <LiveGameScreen
+        key={game.matchId}
         game={humanView!}
+        review={history.review}
+        reviewSaveError={history.saveError}
         sendAction={sendAction}
         actionError={actionError}
         seat={HUMAN_SEAT}
@@ -635,24 +554,50 @@ function LocalSetup({
   onStart: (config: MatchConfig) => void;
 }) {
   const [samples] = useState(() => sampleDecks());
-  const [savedDecks, setSavedDecks] = useState(() => loadSavedDecks());
-  const decks = [...samples, ...savedDecks.map((saved) => saved.deck)];
-
-  const initialIndexOf = (deck: DeckList | undefined) => {
-    if (!deck) return 0;
-    const index = decks.findIndex((d) => d.name === deck.name);
-    return index >= 0 ? index : 0;
+  const readSavedDecksSafely = () => {
+    try {
+      return { decks: loadSavedDecks(), error: null as string | null };
+    } catch (error) {
+      return {
+        decks: [],
+        error:
+          error instanceof Error
+            ? error.message
+            : "保存デッキを読み込めませんでした。",
+      };
+    }
   };
-  const [playerDeckKey, setPlayerDeckKey] = useState(() =>
+  const initialSaved = useMemo(() => readSavedDecksSafely(), []);
+  const [savedDecks, setSavedDecks] = useState(initialSaved.decks);
+  const [storageError, setStorageError] = useState<string | null>(
+    initialSaved.error,
+  );
+  const choices = [
+    ...samples.map((deck, index) => ({ key: String(index), deck })),
+    ...savedDecks.map(({ id, deck }) => ({ key: `saved-${id}`, deck })),
+  ];
+  // 対戦中に保存デッキが編集・削除されても、再戦では対戦時の構成を選べる。
+  const previousKey = (deck: DeckList, key: string) => {
+    const saved = JSON.stringify(deck);
+    const existing = choices.find(
+      (choice) => JSON.stringify(choice.deck) === saved,
+    );
+    if (existing) return existing.key;
+    choices.push({ key, deck });
+    return key;
+  };
+  const initialPlayer =
     initial && !initial.playerDeckRandom
-      ? String(initialIndexOf(initial.playerDeck))
-      : DECK_RANDOM,
-  );
-  const [cpuDeckKey, setCpuDeckKey] = useState<string>(() =>
+      ? previousKey(initial.playerDeck, "match-player")
+      : DECK_RANDOM;
+  const initialCpu =
     initial && !initial.cpuDeckRandom
-      ? String(initialIndexOf(initial.cpuDeck))
-      : DECK_RANDOM,
-  );
+      ? previousKey(initial.cpuDeck, "match-cpu")
+      : DECK_RANDOM;
+  const [playerDeckKey, setPlayerDeckKey] = useState(initialPlayer);
+  const [cpuDeckKey, setCpuDeckKey] = useState(initialCpu);
+  const decks = choices.map((choice) => choice.deck);
+  const validDecks = decks.filter((deck) => validateDeck(deck).ok);
   const [level, setLevel] = useState<AiLevel>(initial?.level ?? "normal");
   const [turnOrder, setTurnOrder] = useState<TurnOrderChoice>(
     initial?.turnOrder ?? "random",
@@ -661,49 +606,69 @@ function LocalSetup({
   // 別タブでのデッキ作成・編集に追従する
   useEffect(() => {
     const syncSavedDecks = (event: StorageEvent) => {
-      if (event.key === SAVED_DECKS_STORAGE_KEY)
-        setSavedDecks(loadSavedDecks());
+      if (event.key === null || event.key === SAVED_DECKS_STORAGE_KEY) {
+        const next = readSavedDecksSafely();
+        setSavedDecks(next.decks);
+        setStorageError(next.error);
+      }
     };
     window.addEventListener("storage", syncSavedDecks);
     return () => window.removeEventListener("storage", syncSavedDecks);
   }, []);
 
+  const effectivePlayerDeckKey =
+    playerDeckKey === DECK_RANDOM ||
+    choices.some((choice) => choice.key === playerDeckKey)
+      ? playerDeckKey
+      : DECK_RANDOM;
+  const effectiveCpuDeckKey =
+    cpuDeckKey === DECK_RANDOM ||
+    choices.some((choice) => choice.key === cpuDeckKey)
+      ? cpuDeckKey
+      : DECK_RANDOM;
+
   const selectedPlayerDeck =
-    playerDeckKey === DECK_RANDOM ? null : decks[Number(playerDeckKey)];
+    effectivePlayerDeckKey === DECK_RANDOM
+      ? null
+      : choices.find((choice) => choice.key === effectivePlayerDeckKey)?.deck;
   const playerDeckOk =
-    playerDeckKey === DECK_RANDOM
-      ? decks.length > 0
+    effectivePlayerDeckKey === DECK_RANDOM
+      ? validDecks.length > 0
       : !!selectedPlayerDeck && validateDeck(selectedPlayerDeck).ok;
-  // 抽選対象はサンプルデッキも含めた選択肢すべて (decks) にする
+  // 抽選対象はサンプルデッキも含めた有効な選択肢すべて (validDecks) にする
   const selectedCpuDeck =
-    cpuDeckKey === DECK_RANDOM ? null : decks[Number(cpuDeckKey)];
+    effectiveCpuDeckKey === DECK_RANDOM
+      ? null
+      : choices.find((choice) => choice.key === effectiveCpuDeckKey)?.deck;
   const cpuDeckOk =
-    cpuDeckKey === DECK_RANDOM
-      ? decks.length > 0
+    effectiveCpuDeckKey === DECK_RANDOM
+      ? validDecks.length > 0
       : !!selectedCpuDeck && validateDeck(selectedCpuDeck).ok;
 
   const start = () => {
     if (!playerDeckOk || !cpuDeckOk) return;
     const playerDeck =
-      playerDeckKey === DECK_RANDOM
-        ? pickRandomDeck(decks)
+      effectivePlayerDeckKey === DECK_RANDOM
+        ? pickRandomDeck(validDecks)
         : selectedPlayerDeck;
     const cpuDeck =
-      cpuDeckKey === DECK_RANDOM ? pickRandomDeck(decks) : selectedCpuDeck;
+      effectiveCpuDeckKey === DECK_RANDOM
+        ? pickRandomDeck(validDecks)
+        : selectedCpuDeck;
     if (!playerDeck || !cpuDeck) return;
     onStart({
       playerDeck,
       cpuDeck,
       level,
       turnOrder,
-      playerDeckRandom: playerDeckKey === DECK_RANDOM,
-      cpuDeckRandom: cpuDeckKey === DECK_RANDOM,
+      playerDeckRandom: effectivePlayerDeckKey === DECK_RANDOM,
+      cpuDeckRandom: effectiveCpuDeckKey === DECK_RANDOM,
     });
   };
 
   return (
     <main className="lobby-shell">
-      <section className="lobby lobby-join">
+      <section className="lobby lobby-join setup-cpu">
         <BackToHome />
         <header className="lobby-hero">
           <span className="eyebrow">VS CPU</span>
@@ -713,49 +678,76 @@ function LocalSetup({
           </p>
         </header>
 
+        {storageError && (
+          <p className="lobby-storage-error" role="alert">
+            {storageError}
+          </p>
+        )}
         {children}
         <div className="lobby-setup-grid">
           <label className="control-card">
             <span>使用デッキ</span>
             <select
-              value={playerDeckKey}
+              value={effectivePlayerDeckKey}
               onChange={(e) => setPlayerDeckKey(e.target.value)}
             >
-              <option value={DECK_RANDOM} disabled={decks.length === 0}>
+              <option value={DECK_RANDOM} disabled={validDecks.length === 0}>
                 ランダム (下の一覧から抽選)
               </option>
-              {decks.map((d, i) => (
-                <option key={i} value={String(i)}>
-                  {d.name} (推し：{getCard(d.oshiId).name})
-                </option>
-              ))}
+              {choices.map(({ key, deck: d }) => {
+                const invalid = !validateDeck(d).ok;
+                return (
+                  <option key={key} value={key} disabled={invalid}>
+                    {d.name} (推し：{getCard(d.oshiId).name})
+                    {invalid ? " — 使用不可" : ""}
+                  </option>
+                );
+              })}
             </select>
           </label>
           <label className="control-card">
             <span>CPUのデッキ</span>
             <select
-              value={cpuDeckKey}
+              value={effectiveCpuDeckKey}
               onChange={(e) => setCpuDeckKey(e.target.value)}
             >
-              <option value={DECK_RANDOM} disabled={decks.length === 0}>
+              <option value={DECK_RANDOM} disabled={validDecks.length === 0}>
                 ランダム (下の一覧から抽選)
               </option>
-              {decks.map((d, i) => (
-                <option key={i} value={String(i)}>
-                  {d.name} (推し：{getCard(d.oshiId).name})
-                </option>
-              ))}
+              {choices.map(({ key, deck: d }) => {
+                const invalid = !validateDeck(d).ok;
+                return (
+                  <option key={key} value={key} disabled={invalid}>
+                    {d.name} (推し：{getCard(d.oshiId).name})
+                    {invalid ? " — 使用不可" : ""}
+                  </option>
+                );
+              })}
             </select>
           </label>
           <label className="control-card">
-            <span>CPUの強さ</span>
+            <span>
+              CPUの強さ
+              <span className="level-meter" aria-hidden="true">
+                {AI_LEVELS.map((value, i) => (
+                  <i
+                    key={value}
+                    className={
+                      i < AI_LEVELS.length - AI_LEVELS.indexOf(level)
+                        ? "lit"
+                        : undefined
+                    }
+                  />
+                ))}
+              </span>
+            </span>
             <select
               value={level}
               onChange={(e) => setLevel(e.target.value as AiLevel)}
             >
-              {LEVELS.map((l) => (
-                <option key={l.value} value={l.value} disabled={l.disabled}>
-                  {l.label}
+              {AI_LEVELS.map((value) => (
+                <option key={value} value={value}>
+                  {LEVEL_LABELS[value]}
                 </option>
               ))}
             </select>
@@ -779,11 +771,12 @@ function LocalSetup({
             disabled={!playerDeckOk || !cpuDeckOk}
             onClick={start}
           >
-            対戦開始
+            対戦開始 <Icon name="arrow" />
           </button>
         </div>
-        {decks.length === 0 &&
-          (playerDeckKey === DECK_RANDOM || cpuDeckKey === DECK_RANDOM) && (
+        {validDecks.length === 0 &&
+          (effectivePlayerDeckKey === DECK_RANDOM ||
+            effectiveCpuDeckKey === DECK_RANDOM) && (
             <p className="setup-deck-note">
               抽選できるデッキがありません。デッキを作成してください。
             </p>

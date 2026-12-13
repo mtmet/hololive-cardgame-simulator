@@ -1,90 +1,69 @@
-// ============================================================
-// 既知の相手デッキリストと公開情報の整合確認
-// 構成が公開済みカードを多重集合としてすべて含む場合だけ採用し、
-// 不整合 (別デッキへの差し替え等) は null へ安全にフォールバックする。
-// ============================================================
+import type { DeckList, GameState, PlayerId } from "../types";
 import { getCard } from "../../data/loader";
-import type { Color } from "../../data/types";
-import type { DeckList, GameState, HolomenStack, PlayerId } from "../types";
+import { collectPendingArchiveRedirectUids } from "../view";
 
-export interface PublicCards {
-  main: Map<string, number>;
-  cheerColors: Map<Color, number>;
-}
-
-function addCount<K>(counts: Map<K, number>, key: K): void {
-  counts.set(key, (counts.get(key) ?? 0) + 1);
-}
-
-function collectStack(
+/** 相手のデッキ構成から判明済みの実体だけを引く。ログや過去の参照は数えない。 */
+export function remainingOpponentCards(
   view: GameState,
-  stack: HolomenStack,
-  result: PublicCards,
-): void {
-  for (const uid of [...stack.cards, ...stack.supports, ...stack.yells]) {
+  seat: PlayerId,
+  deck: DeckList,
+) {
+  const player = view.players[seat];
+  if (view.uidToCard[player.oshiUid] !== deck.oshiId)
+    throw new Error("相手の推しとデッキ構成が一致しません。");
+
+  const main = new Map(Object.entries(deck.main));
+  const cheer = new Map(Object.entries(deck.cheer));
+  const known = new Set([
+    ...player.deck,
+    ...player.hand,
+    ...player.holoPower,
+    ...player.archive,
+    ...player.cheerDeck,
+    ...player.life,
+    ...(player.resolvingSupports ?? []),
+  ]);
+  for (const stack of [player.center, player.collab, ...player.back]) {
+    if (!stack) continue;
+    for (const uid of [...stack.cards, ...stack.supports, ...stack.yells])
+      known.add(uid);
+  }
+  // ダウン処理中のスタックが先行能力で盤面から取り除かれても、
+  // 未アーカイブの公開実体は ruleResolution.current に残る。
+  const currentDown = view.ruleResolution?.current;
+  if (currentDown && currentDown.player === seat) {
+    for (const uid of [
+      ...currentDown.cards,
+      ...currentDown.supports,
+      ...currentDown.yells,
+    ]) {
+      if (!uid.startsWith("history-")) known.add(uid);
+    }
+  }
+  for (const prompt of view.prompts) {
+    if (
+      prompt.type === "cheerAssign" &&
+      (prompt.targetPlayer ?? prompt.player) === seat
+    )
+      known.add(prompt.yellUid);
+    if (prompt.type === "effectAttach" && prompt.player === seat)
+      known.add(prompt.uid);
+  }
+  for (const uid of collectPendingArchiveRedirectUids(view, seat)) {
+    if (!uid.startsWith("hidden")) known.add(uid);
+  }
+  for (const uid of known) {
     const cardId = view.uidToCard[uid];
-    if (!cardId) continue;
-    const card = getCard(cardId);
-    if (card.cardType === "yell") addCount(result.cheerColors, card.color);
-    else if (card.cardType !== "oshi") addCount(result.main, cardId);
+    if (cardId === undefined) continue;
+    const counts = getCard(cardId).cardType === "yell" ? cheer : main;
+    const count = counts.get(cardId);
+    if (!count)
+      throw new Error(
+        `公開カードが相手のデッキ構成と一致しません (${cardId})。`,
+      );
+    counts.set(cardId, count - 1);
   }
-}
-
-/** 相手のステージ・アーカイブに公開されたデッキ由来カードを数える。 */
-export function publicOpponentCards(
-  view: GameState,
-  opp: PlayerId,
-): PublicCards {
-  const result: PublicCards = { main: new Map(), cheerColors: new Map() };
-  const player = view.players[opp];
-  for (const uid of player.archive) {
-    const cardId = view.uidToCard[uid];
-    if (!cardId) continue;
-    const card = getCard(cardId);
-    if (card.cardType === "yell") addCount(result.cheerColors, card.color);
-    else if (card.cardType !== "oshi") addCount(result.main, cardId);
-  }
-  for (const stack of [player.center, player.collab, ...player.back])
-    if (stack && !stack.faceDown) collectStack(view, stack, result);
-  return result;
-}
-
-function containsCounts<K>(
-  available: ReadonlyMap<K, number>,
-  required: ReadonlyMap<K, number>,
-): boolean {
-  for (const [key, count] of required)
-    if ((available.get(key) ?? 0) < count) return false;
-  return true;
-}
-
-function deckCheerColors(deck: DeckList): Map<Color, number> {
-  const counts = new Map<Color, number>();
-  for (const [cardId, count] of Object.entries(deck.cheer)) {
-    const card = getCard(cardId);
-    if (card.cardType === "yell")
-      counts.set(card.color, (counts.get(card.color) ?? 0) + count);
-  }
-  return counts;
-}
-
-/**
- * 既知の相手デッキが公開カードと整合するならそのまま返す。推しカードは常に
- * 公開情報なので一致を必須にし、不整合なら null へフォールバックする。
- */
-export function inferOpponentDeck(
-  view: GameState,
-  opp: PlayerId,
-  opponentDeck: DeckList | null | undefined,
-): DeckList | null {
-  if (!opponentDeck) return null;
-  const player = view.players[opp];
-  const publicOshiId = view.uidToCard[player.oshiUid];
-  if (publicOshiId && opponentDeck.oshiId !== publicOshiId) return null;
-  const published = publicOpponentCards(view, opp);
-  const mainCounts = new Map(Object.entries(opponentDeck.main));
-  if (!containsCounts(mainCounts, published.main)) return null;
-  if (!containsCounts(deckCheerColors(opponentDeck), published.cheerColors))
-    return null;
-  return opponentDeck;
+  const expand = (counts: Map<string, number>) =>
+    [...counts].flatMap(([cardId, count]) => Array<string>(count).fill(cardId));
+  return { main: expand(main), cheer: expand(cheer) };
 }

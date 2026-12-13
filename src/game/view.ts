@@ -4,7 +4,13 @@
 // 独立コピーを作る。オンライン配信 (server/onlineView.ts) と
 // CPU対戦のAI観測 (game/ai/) が共用する。
 // ============================================================
-import type { GameState, PlayerId, Prompt } from "./types";
+import type { Op } from "./effects";
+import type {
+  EffectContextData,
+  GameState,
+  PlayerId,
+  Prompt,
+} from "./types";
 
 /** 視点。席 (0/1)・観戦・未確定 (null) 。観戦とnullは両者の非公開を隠す */
 export type GameViewer = PlayerId | "spectator" | null;
@@ -49,24 +55,50 @@ function hiddenSlotsFor(state: GameState, player: PlayerId): HiddenSlot[] {
   return slots;
 }
 
+/** 公開・閲覧中で移動完了前のカードを、権限のある視点向けに再帰収集する。 */
+function activeRevealedUids(
+  ctx: EffectContextData | undefined,
+  viewer: GameViewer,
+): string[] {
+  if (!ctx) return [];
+  const uids: string[] = [];
+  if (
+    ctx.revealed?.length &&
+    ctx.revealedHistory === false &&
+    (ctx.revealedOwnerOnly === false || ctx.revealedOwner === viewer)
+  )
+    uids.push(...ctx.revealed);
+  for (const op of ctx.rest) {
+    if (op.t === "resume") uids.push(...activeRevealedUids(op.inner, viewer));
+  }
+  return uids;
+}
+
 /** 自分の入力に必要な、非公開領域から一時的に見ているカード。 */
 function promptVisibleUids(
   prompt: Prompt | undefined,
   viewer: GameViewer,
 ): string[] {
-  if (prompt?.type === "effectPickCard" && prompt.revealAll) return prompt.uids;
-  if (viewer === null || viewer === "spectator" || prompt?.player !== viewer)
-    return [];
+  if (!prompt) return [];
+  const uids = "ctx" in prompt ? activeRevealedUids(prompt.ctx, viewer) : [];
+  if (prompt.type === "effectPickCard" && prompt.revealAll) {
+    uids.push(...prompt.uids);
+    return uids;
+  }
+  if (viewer === null || viewer === "spectator" || prompt.player !== viewer)
+    return uids;
   switch (prompt.type) {
     case "effectPickCard":
-      return prompt.uids;
+      uids.push(...prompt.uids);
+      break;
     case "cheerAssign":
-      return [prompt.yellUid];
+      uids.push(prompt.yellUid);
+      break;
     case "effectAttach":
-      return [prompt.uid];
-    default:
-      return [];
+      uids.push(prompt.uid);
+      break;
   }
+  return uids;
 }
 
 /**
@@ -93,6 +125,65 @@ function isInHiddenZone(state: GameState, uid: string): boolean {
   );
 }
 
+function collectArchiveRedirectUidsInOps(
+  ops: readonly Op[] | undefined,
+  out: string[],
+  owner?: PlayerId,
+): void {
+  if (!ops) return;
+  for (const op of ops) {
+    if (op.t === "archiveRedirect") {
+      if (owner === undefined || op.owner === owner) out.push(op.uid);
+    } else if (op.t === "resume") {
+      collectArchiveRedirectUidsInOps(op.inner.rest, out, owner);
+    } else if (op.t === "if" || op.t === "ifElse") {
+      collectArchiveRedirectUidsInOps(op.then, out, owner);
+      if (op.t === "ifElse") collectArchiveRedirectUidsInOps(op.else, out, owner);
+    } else if (op.t === "optionalCost") {
+      collectArchiveRedirectUidsInOps(op.cost, out, owner);
+      collectArchiveRedirectUidsInOps(op.then, out, owner);
+    } else if (op.t === "chooseOps") {
+      collectArchiveRedirectUidsInOps(op.thenOps, out, owner);
+      collectArchiveRedirectUidsInOps(op.elseOps, out, owner);
+    } else if (op.t === "dice") {
+      for (const branch of op.branches)
+        collectArchiveRedirectUidsInOps(branch.ops, out, owner);
+    }
+  }
+}
+
+function collectArchiveRedirectUidsInCtx(
+  ctx: EffectContextData | undefined,
+  out: string[],
+  owner?: PlayerId,
+): void {
+  if (!ctx) return;
+  collectArchiveRedirectUidsInOps(ctx.rest, out, owner);
+  for (const batch of ctx.pendingTriggers ?? [])
+    for (const ability of batch.abilities)
+      collectArchiveRedirectUidsInOps(ability.ops, out, owner);
+}
+
+/** ステージから離脱してアーカイブ置換待機中（どの領域にも未配置）のサポートUIDを収集する。 */
+export function collectPendingArchiveRedirectUids(
+  state: GameState,
+  owner?: PlayerId,
+): string[] {
+  const out: string[] = [];
+  for (const prompt of state.prompts) {
+    if (prompt.type === "effectConfirm") {
+      collectArchiveRedirectUidsInOps(prompt.thenOps, out, owner);
+      collectArchiveRedirectUidsInOps(prompt.elseOps, out, owner);
+    }
+    if ("ctx" in prompt)
+      collectArchiveRedirectUidsInCtx(prompt.ctx, out, owner);
+  }
+  collectArchiveRedirectUidsInCtx(state.ruleResolution?.resume, out, owner);
+  for (const ability of state.ruleResolution?.current?.abilities ?? [])
+    collectArchiveRedirectUidsInOps(ability.ops, out, owner);
+  return out;
+}
+
 /** 誰から見ても公開されているカード。視点によらない。 */
 function publicUids(state: GameState): Set<string> {
   const visible = new Set<string>();
@@ -112,6 +203,9 @@ function publicUids(state: GameState): Set<string> {
   if (current)
     for (const uid of [...current.cards, ...current.supports, ...current.yells])
       if (!isInHiddenZone(state, uid)) visible.add(uid);
+  // ステージから離脱してアーカイブ置換待機中の付与サポートも直前まで公開されていたカード。
+  for (const uid of collectPendingArchiveRedirectUids(state))
+    if (!isInHiddenZone(state, uid)) visible.add(uid);
   return visible;
 }
 
@@ -139,13 +233,46 @@ export function isPublicUid(state: GameState, uid: string): boolean {
     }
   }
   const current = state.ruleResolution?.current;
-  return (
+  if (
     current !== undefined &&
     !isInHiddenZone(state, uid) &&
     (current.cards.includes(uid) ||
       current.supports.includes(uid) ||
       current.yells.includes(uid))
+  )
+    return true;
+  return (
+    !isInHiddenZone(state, uid) &&
+    collectPendingArchiveRedirectUids(state).includes(uid)
   );
+}
+
+/**
+ * 同一プレイヤーの単一選択から連続生成されたプロンプト鎖の長さを返す。
+ * 先頭の cheerAssign / effectAttach が resume === false の間だけ、直後の
+ * 同一プレイヤーの割り当て・残り順指定プロンプトまでを1つの連続操作として保持する。
+ * 既に本人が選択・閲覧済みのカードしか含まないため新たな非公開情報は増えず、
+ * AIシミュレーションでも後続の割り当てや ctx.rest の再開が途切れない。
+ */
+function chainedViewerPromptCount(
+  prompts: readonly Prompt[],
+  viewer: GameViewer,
+): number {
+  const first = prompts[0];
+  if (!first || first.player !== viewer) return 0;
+  let count = 1;
+  while (count < prompts.length) {
+    const prev = prompts[count - 1];
+    const next = prompts[count];
+    if (
+      (prev.type !== "cheerAssign" && prev.type !== "effectAttach") ||
+      prev.resume !== false ||
+      next.player !== viewer
+    )
+      break;
+    count++;
+  }
+  return count;
 }
 
 /** 現在の視点で、実UIDとカードIDの対応を公開してよいカード。 */
@@ -153,16 +280,23 @@ function visibleUidsFor(state: GameState, viewer: GameViewer): Set<string> {
   const visible = publicUids(state);
   if (viewer === 0 || viewer === 1)
     for (const uid of state.players[viewer].hand) visible.add(uid);
-  for (const uid of promptVisibleUids(state.prompts[0], viewer))
-    visible.add(uid);
+  const promptCount = Math.max(
+    state.prompts.length > 0 ? 1 : 0,
+    chainedViewerPromptCount(state.prompts, viewer),
+  );
+  for (let i = 0; i < promptCount; i++)
+    for (const uid of promptVisibleUids(state.prompts[i], viewer))
+      visible.add(uid);
   return visible;
 }
 
-/** 内部カウンタキーの「prefix:uid:suffix」を同じ置換表で隠す。 */
+/** 内部カウンタキーの単独UIDおよび「prefix:uid:suffix」を同じ置換表で隠す。 */
 function remapCompositeKey(
   value: string,
   remap: ReadonlyMap<string, string>,
 ): string {
+  const direct = remap.get(value);
+  if (direct !== undefined) return direct;
   if (!value.includes(":")) return value;
   let changed = false;
   const parts = value.split(":").map((part) => {
@@ -200,6 +334,7 @@ const UID_FIELDS = new Set([
   "eligible",
   "revealed",
   "milled",
+  "replacementArchived",
   "pickedCards",
   "downedCards",
   "downedYells",
@@ -207,7 +342,9 @@ const UID_FIELDS = new Set([
   "downedUidsThisTurn",
   "downedUidsPrevTurn",
   "bloomedCardUidsThisTurn",
+  "returnToHandUids",
   "subSkipUids",
+  "declinedDiceFans",
 ]);
 
 /**
@@ -230,6 +367,8 @@ function remapDeep(
       const item = value[index];
       if (typeof item === "string" && field && UID_FIELDS.has(field))
         value[index] = remap.get(item) ?? item;
+      else if (typeof item === "string" && field === "replacementDone")
+        value[index] = remapCompositeKey(item, keyRemap);
       else remapDeep(item, remap, field, keyRemap, contextHistory);
     }
     return;
@@ -243,11 +382,12 @@ function remapDeep(
       ([
         "pickedCards",
         "milled",
+        "replacementArchived",
         "downedCards",
         "downedYells",
         "downedSupports",
       ].includes(key) ||
-        (key === "revealed" && record.revealedHistory !== false)) &&
+        key === "revealed") &&
       Array.isArray(item) &&
       contextHistory
         ? contextHistory(item, record, key)
@@ -272,7 +412,8 @@ function remapDeep(
  * 渡さず、カードIDを持たない不透明IDだけを渡す。
  */
 export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
-  const view = structuredClone(state);
+  const { replay: _replay, ...position } = state;
+  const view: GameState = structuredClone(position);
   const visible = visibleUidsFor(state, viewer);
   const remap = new Map<string, string>();
   const slotsByPlayer: [HiddenSlot[], HiddenSlot[]] = [
@@ -306,8 +447,16 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
     uids: string[],
     context: Record<string, unknown>,
     field: string,
-  ) =>
-    uids.map((uid) => {
+  ) => {
+    if (field === "revealed" && context.revealedHistory === false) {
+      if (
+        context.revealedOwnerOnly !== false &&
+        context.revealedOwner !== viewer
+      )
+        return [];
+      return uids;
+    }
+    return uids.map((uid) => {
       if (visible.has(uid)) return uid;
       const reference = `history-${field === "pickedCards" ? "picked" : field}-${historyIndex++}`;
       if (
@@ -320,21 +469,33 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
       ) {
         const cardId = state.uidToCard[uid];
         if (cardId !== undefined) view.uidToCard[reference] = cardId;
-        const artwork = state.uidToArtwork?.[uid];
-        if (artwork !== undefined) view.uidToArtwork![reference] = artwork;
+        const artwork = state.uidToArtwork[uid];
+        if (artwork !== undefined) view.uidToArtwork[reference] = artwork;
       }
       return reference;
     });
+  };
   // ダウン処理の直前情報は、先行能力で手札へ戻ったカードの現在位置と切り離す。
   const current = view.ruleResolution?.current;
-  if (current)
+  if (current) {
     for (const field of ["cards", "yells", "supports"] as const)
       current[field] = historyReferences(current[field], {}, `downed-${field}`);
+    if (current.returnToHandUids)
+      current.returnToHandUids = historyReferences(
+        current.returnToHandUids,
+        {},
+        "downed-return",
+      );
+    if (state.prompts[0]?.player !== viewer) current.abilities = [];
+    else
+      for (const ability of current.abilities)
+        ability.id = remapCompositeKey(ability.id, keyRemap);
+  }
   remapDeep(view, remap, undefined, keyRemap, historyReferences);
   for (const uid of visible) {
     const cardId = state.uidToCard[uid];
     if (cardId !== undefined) view.uidToCard[uid] = cardId;
-    const artworkKey = state.uidToArtwork?.[uid];
+    const artworkKey = state.uidToArtwork[uid];
     if (artworkKey !== undefined) view.uidToArtwork[uid] = artworkKey;
   }
 
@@ -348,14 +509,9 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
       const cards = slots
         .map((slot) => ({
           cardId: state.uidToCard[slot.actualUid],
-          artworkKey: state.uidToArtwork?.[slot.actualUid],
+          artworkKey: state.uidToArtwork[slot.actualUid],
         }))
-        .filter(
-          (
-            entry,
-          ): entry is { cardId: string; artworkKey: string | undefined } =>
-            entry.cardId !== undefined,
-        )
+        .filter((entry) => entry.cardId !== undefined)
         .sort(
           (a, b) =>
             a.cardId.localeCompare(b.cardId, "en") ||
@@ -367,7 +523,7 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
         if (card !== undefined) {
           view.uidToCard[opaqueUid] = card.cardId;
           if (card.artworkKey !== undefined)
-            view.uidToArtwork![opaqueUid] = card.artworkKey;
+            view.uidToArtwork[opaqueUid] = card.artworkKey;
         }
       });
     }
@@ -386,8 +542,8 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
         const reference = `history-${field}-p${player}-${index}`;
         const cardId = state.uidToCard[uid];
         if (cardId !== undefined) view.uidToCard[reference] = cardId;
-        const artwork = state.uidToArtwork?.[uid];
-        if (artwork !== undefined) view.uidToArtwork![reference] = artwork;
+        const artwork = state.uidToArtwork[uid];
+        if (artwork !== undefined) view.uidToArtwork[reference] = artwork;
         return reference;
       });
 
@@ -429,8 +585,8 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
       const logUid = `revealed-draw-${entry.id}-${cardIndex}`;
       const cardId = state.uidToCard[actualUid];
       if (cardId !== undefined) view.uidToCard[logUid] = cardId;
-      const artworkKey = state.uidToArtwork?.[actualUid];
-      if (artworkKey !== undefined) view.uidToArtwork![logUid] = artworkKey;
+      const artworkKey = state.uidToArtwork[actualUid];
+      if (artworkKey !== undefined) view.uidToArtwork[logUid] = artworkKey;
       return logUid;
     });
   });
@@ -442,10 +598,27 @@ export function gameViewFor(state: GameState, viewer: GameViewer): GameState {
   if (actualPrompt) {
     // クライアントが解決できるのは先頭だけ。後続プロンプトを同時に送ると、
     // 現在の選択者にも次のプレイヤーの非公開候補数が見えてしまう。
-    view.prompts =
-      actualPrompt.player === viewer || promptIsPublic(actualPrompt)
-        ? [view.prompts[0]]
-        : [privatePromptPlaceholder(actualPrompt.player)];
+    const current = view.prompts[0];
+    if (current.player === viewer) {
+      const chainCount = chainedViewerPromptCount(state.prompts, viewer);
+      view.prompts = view.prompts.slice(0, Math.max(1, chainCount));
+    } else if (promptIsPublic(current)) {
+      view.prompts = [current];
+    } else if (
+      current.type === "jankenHand" ||
+      (current.type === "animationDelay" && current.kind === "janken")
+    ) {
+      // 手を待つ側にも同じモーダルを表示する。効果の続きや相手の手は送らない。
+      current.ctx = {
+        player: current.ctx.player,
+        label: current.ctx.label,
+        rest: [],
+      };
+      if (current.type === "jankenHand") current.winOps = [];
+      view.prompts = [current];
+    } else {
+      view.prompts = [privatePromptPlaceholder(current.player)];
+    }
   }
 
   const prompt = view.prompts[0];

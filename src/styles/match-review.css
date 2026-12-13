@@ -1,0 +1,573 @@
+html:has(.match-review[open]) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+.match-review[open] {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: var(--panel);
+  color: var(--text);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.replay-player {
+  --replay-field-inset: 8px;
+  --replay-field-gap: 6px;
+  --replay-header-button-height: 28px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.replay-controls,
+.replay-track,
+.replay-seek,
+.replay-context {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+.replay-controls {
+  position: relative;
+  z-index: 120;
+  flex-wrap: wrap;
+  padding: 0.5rem var(--replay-field-inset);
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(110deg, #122453, #253579);
+  color: white;
+}
+.replay-player .replay-controls > .replay-transport {
+  background: #ffffff14;
+  border-color: #97acfd66;
+  color: #e7efff;
+}
+.replay-player .replay-controls > .replay-transport:nth-child(2) {
+  background: #64f3f4;
+  color: #132c66;
+}
+.replay-player .replay-controls > .replay-transport:hover:not(:disabled) {
+  color: #182d65;
+  background: #d4f7ff;
+}
+.replay-player .replay-controls :focus-visible {
+  outline-color: #71fffa;
+}
+.replay-controls > :is(select, button) {
+  min-height: 2rem;
+  padding: 0.22rem 0.55rem;
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+.replay-controls > .replay-transport {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  touch-action: manipulation;
+}
+.replay-transport svg,
+.replay-menu-button svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+.replay-mobile-menu {
+  position: absolute;
+  z-index: 130;
+  top: 100%;
+  right: max(var(--replay-field-inset), env(safe-area-inset-right));
+  display: grid;
+  gap: 8px;
+  min-width: 180px;
+  max-height: 65svh;
+  overflow-y: auto;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow-lg);
+}
+.replay-mobile-menu > .game-icon-button {
+  justify-self: end;
+}
+.replay-track {
+  flex: 1 1 18rem;
+}
+.replay-export {
+  flex: none;
+}
+.replay-seek {
+  flex: 1;
+  white-space: nowrap;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+.replay-seek input {
+  flex: 1;
+  min-width: 1.5rem;
+  width: 100%;
+  min-height: 0;
+  height: 1.5rem;
+  padding: 0;
+  margin: 0;
+  accent-color: #4aebf2;
+}
+.replay-player .game-screen {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+}
+.replay-player .game-header {
+  display: grid;
+  grid-template-areas: "turn steps context";
+  grid-template-columns: clamp(10rem, 18%, 16rem) minmax(0, 1fr) minmax(
+      0,
+      min(36%, 21rem)
+    );
+  align-items: center;
+  min-height: 0;
+  padding-block: 4px;
+}
+.replay-player .turn-label {
+  grid-area: turn;
+  min-width: 0;
+}
+.replay-player .turn-label::before {
+  flex: none;
+}
+.replay-player .turn-label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.replay-player .steps {
+  grid-area: steps;
+  min-width: 0;
+}
+.replay-player .game-compact .game-header {
+  padding-block: 3px;
+  grid-template-areas: "turn context";
+  grid-template-columns: min(8.5rem, 33%) minmax(0, 1fr);
+  column-gap: 4px;
+}
+.replay-player .game-compact .turn-label::before {
+  display: none;
+}
+.replay-player .game-compact .turn-label {
+  font-size: clamp(11px, 3vw, 12px);
+}
+.replay-player .replay-context {
+  grid-area: context;
+  overflow-x: auto;
+  scrollbar-width: none;
+  height: calc(var(--replay-header-button-height) + 10px);
+  padding: 5px 4px;
+  gap: 4px;
+}
+.replay-player .game-header .replay-context button {
+  flex: none;
+  height: var(--replay-header-button-height);
+  min-height: 0;
+  padding: 0 0.55rem;
+  font-size: 0.82rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.replay-player .game-compact .game-header .replay-context button {
+  padding-inline: 5px;
+  font-size: clamp(0.6875rem, 3.2vw, 0.75rem);
+}
+.replay-player .replay-context button:focus-visible {
+  outline-offset: 1px;
+}
+.replay-player .boards {
+  min-height: 0;
+  min-width: 0;
+  isolation: isolate;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.replay-player .game-screen:not(.game-compact) .board {
+  padding-block: 7px;
+}
+/* 再生では両席の手札を盤面の下に並べる。 */
+@media (min-width: 1051px) {
+  .replay-player .game-screen {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(350px, 32%, 540px);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas: "header header" "boards sidebar" "hands sidebar";
+  }
+  .replay-player .game-body {
+    display: contents;
+  }
+  .replay-player .game-header {
+    grid-area: header;
+  }
+  .replay-player .boards {
+    grid-area: boards;
+    padding-block: 4px;
+  }
+  .replay-player .sidebar {
+    grid-area: sidebar;
+    width: auto;
+    min-width: 0;
+  }
+  .replay-player .hand-area {
+    grid-area: hands;
+  }
+}
+@media (min-width: 761px) and (max-width: 1050px) and (min-height: 601px) {
+  .replay-player .sidebar {
+    height: clamp(128px, 20dvh, 220px);
+    min-height: 0;
+    flex-shrink: 0;
+  }
+}
+.replay-context button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.replay-context .card {
+  height: calc(var(--replay-header-button-height) - 6px);
+  width: auto;
+  aspect-ratio: 5 / 7;
+}
+.replay-player .board :is(.slot, .pile) {
+  position: relative;
+}
+:root .replay-player button.replay-zone-trigger {
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+}
+.replay-player .slot:has(> .replay-zone-trigger) > :not(.replay-zone-trigger),
+.replay-player
+  .slot:has(> .replay-zone-trigger)
+  > :not(.replay-zone-trigger)
+  * {
+  pointer-events: none;
+}
+:root .replay-player button.replay-zone-trigger:is(:hover, :focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+.replay-player .hand-area {
+  position: relative;
+  flex: 0 0 auto;
+  background: var(--panel);
+  padding: 0;
+}
+.replay-player .game-compact .hand-area {
+  overflow: visible;
+  border-top: 0;
+}
+/* 詳細を開閉しても、盤面の高さとスクロール位置を保つ。 */
+.replay-player .game-compact .mobile-card-panel {
+  position: absolute;
+  bottom: 100%;
+  inset-inline: 0;
+  max-height: 34svh;
+}
+.replay-hands {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(0.35rem, 1.2vw, 1rem);
+  padding: 0.25rem var(--replay-field-inset)
+    max(0.5rem, env(safe-area-inset-bottom));
+}
+.replay-player .game-compact .replay-hands {
+  padding-top: 2px;
+}
+.replay-hand {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+  padding: 0.35rem 0.55rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: var(--panel2);
+}
+:root button.replay-hand-title {
+  align-self: flex-start;
+  min-height: 0;
+  padding: 0 0.15rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: 0.82rem;
+}
+.replay-hand-title b {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+.replay-hand-cards {
+  --hand-gap: clamp(2px, 0.4vw, 7px);
+  --hand-card-width: clamp(
+    3.5rem,
+    calc((100cqw - 4px + var(--hand-gap)) / 7 - var(--hand-gap)),
+    4.85rem
+  );
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: var(--hand-gap);
+  width: 100%;
+  /* カード、上下の余白、ネイティブの横スクロールバーの場所を常に確保する。 */
+  height: calc(var(--hand-card-width) * 7 / 5 + 17px);
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 5px 2px 2px;
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+}
+.replay-hand-cards .card {
+  flex: 0 0 var(--hand-card-width);
+  height: auto;
+  min-width: 0;
+  aspect-ratio: 5/7;
+  margin: 0;
+}
+.game-compact .replay-hand-cards {
+  --hand-card-width: clamp(2.5rem, 11vw, 3rem);
+}
+:root .replay-player button.replay-label-button {
+  all: unset;
+  cursor: pointer;
+}
+:root .replay-player button.replay-label-button:is(:hover, :focus-visible) {
+  text-decoration: underline;
+}
+:root .replay-player button.replay-label-button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+:root .replay-area-body .replay-area-card {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0.2rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.replay-card-order {
+  position: absolute;
+  top: 0.3rem;
+  left: 0.3rem;
+  min-width: 1.5rem;
+  padding: 0.1rem 0.3rem;
+  border-radius: 0.3rem;
+  background: var(--text);
+  color: var(--panel);
+  text-align: center;
+  font-weight: 700;
+}
+.replay-card-position {
+  display: block;
+  margin-top: 0.25rem;
+  font-weight: 600;
+  text-align: center;
+}
+.replay-hand-cards .card-draw-pending {
+  visibility: hidden;
+}
+.replay-player .draw-fx-flight[data-flight-kind="handReturn"] {
+  animation-fill-mode: both;
+}
+.replay-area-dialog {
+  width: min(48rem, 94vw);
+  max-height: 86dvh;
+  padding: 0;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.85rem;
+  overflow: hidden;
+}
+.replay-area-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.replay-area-dialog::backdrop {
+  background: rgb(12 29 39 / 60%);
+}
+.replay-area-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.65rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+.replay-area-dialog h2 {
+  font-size: 1.05rem;
+  margin: 0;
+}
+.replay-area-body {
+  overflow: auto;
+  padding: 0 1rem 1rem;
+  overscroll-behavior: contain;
+}
+.replay-area-body h3 {
+  font-size: 0.92rem;
+  margin: 1rem 0 0.5rem;
+}
+.replay-area-body p {
+  font-size: 0.85rem;
+  margin: 0.4rem 0;
+}
+.replay-area-body ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(6.3rem, 1fr));
+  gap: 0.8rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.replay-area-body li {
+  min-width: 0;
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+.replay-area-body .card {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 5/7;
+}
+@media (max-width: 700px) {
+  .replay-player {
+    --replay-field-inset: 6px;
+  }
+  .replay-controls {
+    gap: 0.2rem;
+  }
+  .replay-controls > :is(button, select) {
+    min-height: 28px;
+    padding: 2px 6px;
+  }
+  .replay-track {
+    flex-basis: 10rem;
+  }
+  .replay-hand {
+    padding: 0.35rem;
+    gap: 0.25rem;
+  }
+  .replay-hands {
+    gap: 0.3rem;
+  }
+}
+@media (max-width: 760px), (max-width: 1050px) and (max-height: 600px) {
+  .replay-controls {
+    display: grid;
+    grid-template-columns:
+      repeat(3, 32px) repeat(2, minmax(0, max-content))
+      minmax(0, 1fr) auto auto;
+    gap: 4px;
+    padding-top: max(0.5rem, env(safe-area-inset-top));
+    padding-inline: max(var(--replay-field-inset), env(safe-area-inset-left))
+      max(var(--replay-field-inset), env(safe-area-inset-right));
+  }
+  .replay-controls select {
+    min-width: 0;
+    font-size: 0.75rem;
+    padding-inline: 4px;
+  }
+  .replay-controls > .replay-menu-button {
+    grid-column: -3;
+    grid-row: 1;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    min-height: 0;
+    padding: 0;
+    touch-action: manipulation;
+  }
+  .replay-back {
+    grid-column: -2;
+    grid-row: 1;
+  }
+  .replay-controls > .replay-back {
+    height: 28px;
+    min-height: 0;
+    padding: 0 5px;
+    font-size: clamp(0.6875rem, 3.2vw, 0.75rem);
+  }
+  .replay-track {
+    grid-column: 6;
+    grid-row: 1;
+  }
+  .replay-player .game-compact {
+    padding-top: 0;
+  }
+}
+@media (max-width: 540px) {
+  .replay-controls {
+    grid-template-columns:
+      repeat(3, 32px) minmax(0, max-content) minmax(0, 1fr)
+      auto auto;
+  }
+  .replay-controls select {
+    justify-self: start;
+    max-width: 100%;
+  }
+  .replay-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+@media (max-width: 360px) {
+  .replay-controls {
+    column-gap: 2px;
+  }
+  .replay-controls select {
+    padding-inline: 1px;
+    font-size: 0.6875rem;
+  }
+}
+@media (max-height: 600px) {
+  .replay-player .game-compact .replay-hands {
+    padding-block: 2px;
+  }
+}
+@media (max-width: 1050px) and (max-height: 600px) and (orientation: landscape) {
+  .replay-player .game-compact .hand-area {
+    border-inline: 0;
+  }
+  .replay-player .game-compact .replay-hands {
+    column-gap: var(--replay-field-gap);
+  }
+}

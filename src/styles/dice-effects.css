@@ -1,4 +1,4 @@
-/* 白い盤面に馴染むサイコロ。時間は engine/animation.ts からCSS変数で受け取る。 */
+/* サイコロとじゃんけん。時間は engine/animation.ts からCSS変数で受け取る。 */
 .dice-fx {
   position: fixed;
   inset: 0;
@@ -16,8 +16,8 @@
 .dice-fx-backdrop {
   position: absolute;
   inset: 0;
-  background: rgb(246 250 252 / 55%);
-  backdrop-filter: blur(1px);
+  background: rgb(4 10 37 / 57%);
+  backdrop-filter: blur(3px);
 }
 .dice-fx-panel {
   position: relative;
@@ -27,11 +27,16 @@
   max-height: calc(100svh - 32px);
   padding: 22px 18px;
   overflow: hidden;
-  border: 1px solid var(--border-strong);
-  border-radius: 18px;
-  background: var(--panel);
-  color: var(--text);
-  box-shadow: var(--shadow-dialog);
+  border: 1px solid #7fc6ffb3;
+  border-radius: 20px;
+  background:
+    radial-gradient(ellipse at 50% 0, #284a9a65, transparent 75%),
+    url("../assets/field.svg") center/cover,
+    #0c173b;
+  color: white;
+  box-shadow:
+    0 18px 60px #00062c77,
+    inset 0 2px #8defff60;
   text-align: center;
 }
 .dice-fx-panel header {
@@ -39,7 +44,7 @@
   gap: 5px;
 }
 .dice-fx-owner {
-  color: var(--accent-strong);
+  color: #73fff2;
   font-size: 12px;
   font-weight: 700;
 }
@@ -47,9 +52,83 @@
   font-size: 17px;
 }
 .dice-fx-source {
-  color: var(--muted);
+  color: #ccd9ff;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+.janken-panel {
+  width: min(calc(100vw - 32px), 360px);
+  overflow-y: auto;
+}
+dialog.janken-panel {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+}
+dialog.janken-panel:not([open]) {
+  display: none;
+}
+dialog.janken-panel::backdrop {
+  background: rgb(4 10 37 / 57%);
+  backdrop-filter: blur(3px);
+}
+.janken-playback {
+  display: grid;
+  place-items: center;
+}
+.janken-hands {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  min-height: 108px;
+}
+.janken-panel .janken-hands > * {
+  display: grid;
+  flex: 1 1 0;
+  min-width: 0;
+  justify-items: center;
+  align-content: center;
+  gap: 7px;
+  padding: 10px 4px;
+  overflow-wrap: anywhere;
+  border-radius: 13px;
+  border: 1px solid #a0cfff52;
+  background: #647be433;
+  color: white;
+  font-size: 13px;
+}
+.janken-hands > button:is(:hover, :focus-visible):not(:disabled) {
+  background: #166496;
+  border-color: #6ef5ff;
+  box-shadow: 0 0 16px #40eeff33;
+}
+.janken-symbol {
+  font-size: 36px;
+  line-height: 1.25;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .janken-panel[data-phase="rolling"] .janken-symbol {
+    animation: janken-shake calc(var(--dice-roll-time) / 3) ease-in-out 3;
+  }
+  .janken-panel[data-phase="result"] .janken-symbol,
+  .dice-fx:not(.is-reduced)[data-phase="result"] .dice-fx-value {
+    animation: reveal-roll 340ms cubic-bezier(0.17, 0.89, 0.28, 1.36) both;
+  }
+}
+@keyframes reveal-roll {
+  from {
+    opacity: 0;
+    transform: scale(0.68) translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+@keyframes janken-shake {
+  50% {
+    transform: translateY(-6px) rotate(-10deg);
+  }
 }
 .dice-fx-grid {
   --die-size: min(
@@ -78,7 +157,7 @@
 }
 .dice-fx-caption {
   min-height: 14px;
-  color: var(--muted);
+  color: #ccd9ff;
 }
 .dice-fx-perspective {
   position: relative;
@@ -157,7 +236,7 @@
   width: 90%;
   height: 12%;
   border-radius: 50%;
-  background: #244e6630;
+  background: #44eaff75;
   filter: blur(3px);
   animation: dice-fx-shadow var(--dice-roll-time) linear
     calc(var(--dice-delay) + var(--die-delay)) both;
@@ -169,6 +248,7 @@
   border: 1px solid var(--border-strong);
   border-radius: 12%;
   background: var(--panel2);
+  color: var(--text);
   font-size: 24px;
   font-weight: 800;
 }
@@ -198,8 +278,8 @@
 .dice-fx-modified {
   padding: 3px 5px;
   border-radius: 6px;
-  background: var(--panel3);
-  color: var(--accent-strong);
+  background: #14dac428;
+  color: #73fff2;
 }
 .dice-fx-summary {
   display: flex;
@@ -208,7 +288,7 @@
   gap: 6px 18px;
   margin: 0;
   padding-top: 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid #9cacff40;
   font-size: 13px;
   line-height: 1.35;
 }
@@ -224,7 +304,7 @@
   gap: 2px;
 }
 .dice-fx-summary strong {
-  color: var(--accent-strong);
+  color: #73fff2;
   font-size: 21px;
 }
 .dice-fx.is-reduced {

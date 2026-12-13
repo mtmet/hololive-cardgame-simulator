@@ -10,7 +10,7 @@ export function parseSupportUseLimit(
   let m = text.match(/自分の〈([^〉]+)〉はターンに(\d+)回しか使えない/);
   if (m) return { name: m[1], n: parseInt(m[2], 10) };
   m = text.match(
-    /自分の#([^\s、]+?)を持つ(イベント|アイテム|スタッフ|ツール|マスコット|ファン)はターンに(\d+)回しか使えない/,
+    /自分の#([^、を]+?)を持つ(イベント|アイテム|スタッフ|ツール|マスコット|ファン)はターンに(\d+)回しか使えない/,
   );
   if (m) return { tag: m[1], supportType: m[2], n: parseInt(m[3], 10) };
   return null;
@@ -40,7 +40,7 @@ export function parsePlayConditions(description: string): {
   let rest = description;
   let allowFirstPlayerFirstTurnOshiNames: string[] | undefined;
   rest = rest.replace(
-    /このカードは、自分の推しホロメンが((?:〈[^〉]+〉)+)なら、自分が先攻で最初のターンでも使える。?/,
+    /このカードは、自分の推しホロメンが((?:〈[^〉]+〉)(?:か〈[^〉]+〉)*)なら、自分が先攻で最初のターンでも使える。?/,
     (_all, rawNames: string) => {
       allowFirstPlayerFirstTurnOshiNames = parseNames(rawNames);
       return "";
@@ -52,6 +52,16 @@ export function parsePlayConditions(description: string): {
     const body = m[1];
     let matched = false;
     for (const part of body.split(/で、|、かつ/)) {
+      const lost = part.match(/自分のライフが初期ライフから(\d+)以上減ってい/);
+      if (lost) {
+        conditions.push({
+          c: "cond",
+          cond: { c: "lifeLostAtLeast", n: num(lost[1]) },
+          text: part,
+        });
+        matched = true;
+        continue;
+      }
       let mm = part.match(/自分の手札がこのカードを含まずに(\d+)枚以下/);
       if (mm) {
         conditions.push({ c: "handAtMost", n: num(mm[1]) });
@@ -100,11 +110,18 @@ export function parsePlayConditions(description: string): {
         /自分のステージのホロメン全員が#([^、を]+?)を持つホロメン/,
       );
       if (mm) {
-        conditions.push({ c: "stageAll", filter: { tag: mm[1] } });
+        conditions.push({
+          c: "stageAll",
+          filter: {
+            tag: mm[1] === "アソビ★まわり隊" ? "アソビ★まわり隊！" : mm[1],
+          },
+        });
         matched = true;
         continue;
       }
-      mm = part.match(/自分のステージのホロメン全員が((?:〈[^〉]+〉)+)/);
+      mm = part.match(
+        /自分のステージのホロメン全員が((?:〈[^〉]+〉)(?:か〈[^〉]+〉)*)/,
+      );
       if (mm) {
         conditions.push({
           c: "stageAll",

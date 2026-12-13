@@ -1,7 +1,12 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { getCard } from "../../data/loader";
 import { HomeFooter, HomeHeader, HomeHero, Icon } from "../common/Brand";
+import cpuArt from "../../assets/cpu.svg";
+import onlineArt from "../../assets/network.svg";
+import "../../styles/home.css";
 import { CardView } from "../cards/CardView";
+import { downloadJson } from "../common/downloadJson";
+import { MatchHistoryLibrary } from "./MatchHistoryLibrary";
 import {
   createSavedDeckId,
   deckExportFileName,
@@ -30,35 +35,68 @@ type DeckBuilderState =
   | { mode: "edit"; savedDeckId: string }
   | null;
 
+function readSavedDecksSafely(): {
+  decks: SavedDeck[];
+  error: string | null;
+} {
+  try {
+    return { decks: loadSavedDecks(), error: null };
+  } catch (error) {
+    return {
+      decks: [],
+      error:
+        error instanceof Error
+          ? error.message
+          : "保存デッキを読み込めませんでした。",
+    };
+  }
+}
+
 /** デッキ管理・CPU対戦・オンライン対戦へのホーム画面。 */
 export function Lobby() {
-  const [savedDecks, setSavedDecks] = useState<SavedDeck[]>(() =>
-    loadSavedDecks(),
-  );
+  const initialSaved = useMemo(() => readSavedDecksSafely(), []);
+  const [savedDecks, setSavedDecks] = useState<SavedDeck[]>(initialSaved.decks);
   const [onlineRoom, setOnlineRoom] = useState("");
   const [onlineRoomTouched, setOnlineRoomTouched] = useState(false);
   const [building, setBuilding] = useState<DeckBuilderState>(null);
-  const [storageError, setStorageError] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(
+    initialSaved.error,
+  );
+  const [storageLoadFailed, setStorageLoadFailed] = useState<boolean>(
+    initialSaved.error !== null,
+  );
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importErrors, setImportErrors] = useState<string[]>([]);
   const importInputRef = useRef<HTMLInputElement>(null);
 
-  // ロビー⇔デッキ構築は同一ページの表示切り替えのため、モバイル等で
-  // windowがスクロールしているとその位置が持ち越される。切り替え時に先頭へ戻す
+  // デッキ構築は先頭から開き、ホームへ戻るときはナビで選んだ位置を復元する。
   useEffect(() => {
-    window.scrollTo(0, 0);
+    const section =
+      !building && document.getElementById(window.location.hash.slice(1));
+    if (section) section.scrollIntoView({ behavior: "instant" });
+    else window.scrollTo({ top: 0, behavior: "instant" });
   }, [building]);
 
   useEffect(() => {
     const syncSavedDecks = (event: StorageEvent) => {
-      if (event.key === SAVED_DECKS_STORAGE_KEY)
-        setSavedDecks(loadSavedDecks());
+      if (event.key === null || event.key === SAVED_DECKS_STORAGE_KEY) {
+        const next = readSavedDecksSafely();
+        setSavedDecks(next.decks);
+        setStorageError(next.error);
+        setStorageLoadFailed(next.error !== null);
+      }
     };
     window.addEventListener("storage", syncSavedDecks);
     return () => window.removeEventListener("storage", syncSavedDecks);
   }, []);
 
   const persistSavedDecks = (next: SavedDeck[]): boolean => {
+    if (storageLoadFailed) {
+      setStorageError(
+        "既存の保存デッキを読み込めない状態のため、上書きによる消失を防ぐため保存を停止しています。ブラウザのストレージ設定を確認してください。",
+      );
+      return false;
+    }
     try {
       saveSavedDecks(next);
       setSavedDecks(next);
@@ -98,7 +136,7 @@ export function Lobby() {
           onDone={(deck) => {
             if (!deck) {
               setBuilding(null);
-              setStorageError(null);
+              if (!storageLoadFailed) setStorageError(null);
               return;
             }
             const nameError = deckNameInputError(deck.name);
@@ -136,16 +174,6 @@ export function Lobby() {
     )
       return;
     persistSavedDecks([]);
-  };
-
-  const downloadJson = (fileName: string, text: string) => {
-    const blob = new Blob([text], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = fileName;
-    anchor.click();
-    URL.revokeObjectURL(url);
   };
 
   const exportAllDecks = () => {
@@ -212,15 +240,16 @@ export function Lobby() {
     : null;
 
   const createDeck = () => {
+    if (storageLoadFailed) return;
     setStorageError(null);
     setBuilding({ mode: "create" });
   };
 
   return (
     <div className="home-page" id="home">
-      <HomeHeader onBuild={createDeck} />
+      <HomeHeader onBuild={createDeck} buildDisabled={storageLoadFailed} />
       <main id="main-content" className="home-main" tabIndex={-1}>
-        <HomeHero onBuild={createDeck} />
+        <HomeHero onBuild={createDeck} buildDisabled={storageLoadFailed} />
         <div className="home-content">
           <section className="home-play" id="play" aria-labelledby="play-title">
             <div className="play-heading">
@@ -235,19 +264,11 @@ export function Lobby() {
                 aria-labelledby="cpu-entry-title"
               >
                 <div className="online-entry-inner">
-                  <div className="play-card-top">
-                    <span className="play-icon">
-                      <Icon name="gamepad" />
-                    </span>
-                    <span className="play-tag">CPU</span>
-                  </div>
+                  <img className="mode-art" src={cpuArt} alt="" />
                   <div className="online-entry-copy">
+                    <span className="play-tag">VS CPU</span>
                     <h2 id="cpu-entry-title">CPU対戦</h2>
-                    <p>
-                      CPUを相手に一人で対戦します。
-                      <br />
-                      強さは5段階から選択できます。
-                    </p>
+                    <p>5段階の強さから選んでソロプレイ。</p>
                   </div>
                   <div className="online-entry-form online-entry-form--end">
                     <button
@@ -269,19 +290,11 @@ export function Lobby() {
                 aria-labelledby="online-entry-title"
               >
                 <div className="online-entry-inner">
-                  <div className="play-card-top">
-                    <span className="play-icon">
-                      <Icon name="globe" />
-                    </span>
-                    <span className="play-tag">ONLINE</span>
-                  </div>
+                  <img className="mode-art" src={onlineArt} alt="" />
                   <div className="online-entry-copy">
+                    <span className="play-tag">ONLINE</span>
                     <h2 id="online-entry-title">オンライン対戦</h2>
-                    <p>
-                      部屋コードを指定してオンラインで対戦します。
-                      <br />
-                      同じコードまたは招待URLで参加できます。
-                    </p>
+                    <p>同じ部屋コードで友達と対戦。</p>
                   </div>
                   <form
                     className="online-entry-form"
@@ -344,9 +357,12 @@ export function Lobby() {
                     マイデッキ{" "}
                     <span className="deck-total">{savedDecks.length}</span>
                   </h2>
-                  <p>保存済みデッキの作成・編集と入出力を行います。</p>
                 </div>
-                <button className="primary" onClick={createDeck}>
+                <button
+                  className="primary"
+                  disabled={storageLoadFailed}
+                  onClick={createDeck}
+                >
                   <Icon name="plus" />
                   新しいデッキを作成
                 </button>
@@ -360,6 +376,8 @@ export function Lobby() {
                   <div className="saved-deck-library-tools">
                     <button
                       type="button"
+                      className="home-import"
+                      disabled={storageLoadFailed}
                       onClick={() => importInputRef.current?.click()}
                     >
                       <Icon name="upload" />
@@ -490,6 +508,7 @@ export function Lobby() {
               </div>
             </section>
           </section>
+          <MatchHistoryLibrary />
         </div>
       </main>
       <HomeFooter />

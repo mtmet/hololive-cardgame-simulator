@@ -240,6 +240,13 @@ button {
   pointer-events: none;
   z-index: 12;
 }
+/* 複数のエールが飛行中でも、枚数表示にまとまるまでは丸を同じ行に置く。 */
+.stack-wrap > .yell-dots:not(.yell-dots-collapsed) {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, var(--yell-dot-size));
+  justify-items: center;
+}
 .stack-cards {
   position: relative;
 }
@@ -453,6 +460,12 @@ button {
   gap: 8px;
   margin: 12px 0;
 }
+.pick-deck-preview {
+  margin: 12px 0;
+}
+.pick-deck-preview summary {
+  cursor: pointer;
+}
 .pick-use-actions {
   display: flex;
   justify-content: center;
@@ -494,12 +507,6 @@ button {
   line-height: 1.35;
   overflow-wrap: anywhere;
   text-align: center;
-}
-.hint-list {
-  text-align: left;
-  font-size: 12px;
-  color: var(--muted);
-  line-height: 1.8;
 }
 .seat-select {
   display: flex;

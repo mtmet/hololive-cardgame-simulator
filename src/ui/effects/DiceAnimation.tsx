@@ -145,7 +145,7 @@ export function DiceAnimation({
           {effect.results.map((result, index) => (
             <Die
               key={index}
-              rolled={effect.rolledResults[index] ?? result}
+              rolled={effect.rolledResults[index]}
               result={result}
               index={index}
               caption={

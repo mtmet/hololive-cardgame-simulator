@@ -14,7 +14,7 @@ interface HandAreaProps {
   sortedHand: string[];
   mulliganVisualHand: MulliganVisualHand | null;
   pendingDrawUids: Set<string>;
-  canPreviewHandWhileSelecting: (uid: string) => boolean;
+  canSelectHand: (uid: string) => boolean;
   actionClassFor: (uid: string) => string | undefined;
   selectingHand: boolean;
   selection: Selection;
@@ -36,7 +36,7 @@ export function HandArea({
   sortedHand,
   mulliganVisualHand,
   pendingDrawUids,
-  canPreviewHandWhileSelecting,
+  canSelectHand,
   actionClassFor,
   selectingHand,
   selection,
@@ -48,25 +48,29 @@ export function HandArea({
   return (
     <div className="hand-row">
       <span className="hand-label">
-        手札 ({me.hand.length}枚)
-        <br />
-        相手: {game.players[opp].hand.length}枚
+        <span>
+          手札 <b>{me.hand.length}</b>枚
+        </span>
+        <span>
+          相手 <b>{game.players[opp].hand.length}</b>枚
+        </span>
       </span>
       <div className="hand-cards">
         {sortedHand.map((uid) => {
           const concealed = !!mulliganVisualHand && isPrivateDrawUid(uid);
           const cardId = concealed ? undefined : game.uidToCard[uid];
           const card = cardId ? getCard(cardId) : null;
+          const selectable = selectingHand && canSelectHand(uid);
           const previewVisible =
             !!card &&
             !mulliganVisualHand &&
             !pendingDrawUids.has(uid) &&
-            canPreviewHandWhileSelecting(uid);
+            selectable;
           return (
             <div className="hand-card-visual" key={uid} data-hand-uid={uid}>
               <CardView
                 cardId={card?.id}
-                artworkKey={game.uidToArtwork?.[uid]}
+                artworkKey={game.uidToArtwork[uid]}
                 faceDown={concealed || !card}
                 size="md"
                 animationUid={uid}
@@ -74,9 +78,7 @@ export function HandArea({
                 className={[
                   pendingDrawUids.has(uid) ? "card-draw-pending" : undefined,
                   actionClassFor(uid),
-                  selectingHand && !canPreviewHandWhileSelecting(uid)
-                    ? "card-dimmed"
-                    : undefined,
+                  selectingHand && !selectable ? "card-dimmed" : undefined,
                 ]
                   .filter(Boolean)
                   .join(" ")}
@@ -98,7 +100,7 @@ export function HandArea({
                   cardName={card.name}
                   className="hand-card-zoom"
                   onPreview={() =>
-                    openCardPreview(card.id, [], game.uidToArtwork?.[uid])
+                    openCardPreview(card.id, [], game.uidToArtwork[uid])
                   }
                 />
               )}

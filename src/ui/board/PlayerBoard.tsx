@@ -1,3 +1,5 @@
+import { useAnimationClock } from "../effects/animationClock";
+import { zoneLabel, type ReplayArea, type ReplayZone } from "./replayAreas";
 import {
   useEffect,
   useLayoutEffect,
@@ -73,6 +75,7 @@ function HpBar({
   damageDelay?: number;
   stateChangeDelay?: number;
 }) {
+  const clock = useAnimationClock();
   const displayedHpRef = useRef({ current, max });
   const [displayedCurrent, setDisplayedCurrent] = useState(current);
   const [displayedMax, setDisplayedMax] = useState(max);
@@ -107,11 +110,10 @@ function HpBar({
         ? damageDelay
         : 0;
     if (delay > 0) {
-      const timer = window.setTimeout(applyChange, delay);
-      return () => window.clearTimeout(timer);
+      return clock.after(applyChange, delay);
     }
     applyChange();
-  }, [current, max, damageDelay, stateChangeDelay]);
+  }, [current, max, damageDelay, stateChangeDelay, clock]);
 
   return (
     <span
@@ -119,7 +121,7 @@ function HpBar({
       role="meter"
       aria-label={`HP ${displayedCurrent}/${displayedMax}`}
       aria-valuemin={0}
-      aria-valuemax={displayedMax}
+      aria-valuemax={Math.max(displayedMax, displayedCurrent)}
       aria-valuenow={displayedCurrent}
       title={`HP ${displayedCurrent}/${displayedMax} (ダメージ${displayedMax - displayedCurrent})`}
       style={{ "--hp-percent": `${ratio}%` } as CSSProperties}
@@ -173,12 +175,14 @@ export function PlayerBoard({
   actionClassFor,
   targeting = false,
   canSelectStack,
+  onInspect,
 }: {
   game: GameState;
   player: PlayerId;
   seat: PlayerId;
   /** 観戦などで盤面からのドラッグ操作を無効化する */
   interactive?: boolean;
+  onInspect?: (area: ReplayArea) => void;
   hpChangeDelays: ReadonlyMap<number, number>;
   flipped?: boolean;
   /** スタックのドラッグ開始候補 (useCardDrag.press へ委譲) */
@@ -207,9 +211,40 @@ export function PlayerBoard({
   canSelectStack?: (player: PlayerId, pos: StagePosition) => boolean;
 }) {
   const p = game.players[player];
+  const showEmptyBack = p.back.length < 5 || E.stageCount(p) < 6;
+  const backSlots = p.back.length + Number(showEmptyBack);
   const own = interactive && player === seat;
   const isSel = (pos: StagePosition) =>
     selectedStack?.player === player && posEq(selectedStack.pos, pos);
+
+  const inspectZone = (zone: ReplayZone) =>
+    onInspect ? (
+      <button
+        type="button"
+        className="replay-zone-trigger"
+        aria-label={`${p.name}の${zoneLabel(zone)}`}
+        onClick={() => onInspect({ player, zone })}
+      />
+    ) : null;
+
+  const slotLabel = (zone: ReplayZone, label: string, exposed: boolean) =>
+    onInspect && exposed ? (
+      <span className="slot-label">
+        <button
+          type="button"
+          className="replay-label-button"
+          aria-label={`${p.name}の${zoneLabel(zone)}`}
+          onClick={() => onInspect({ player, zone })}
+        >
+          {label}
+        </button>
+      </span>
+    ) : (
+      <>
+        {inspectZone(zone)}
+        <span className="slot-label">{label}</span>
+      </>
+    );
 
   const stackView = (
     stack: HolomenStack | null,
@@ -225,7 +260,7 @@ export function PlayerBoard({
         className={`slot${targeting && stack ? (canSelectStack?.(player, pos) ? " target-candidate" : " target-unavailable") : ""}`}
         key={label}
       >
-        <span className="slot-label">{label}</span>
+        {slotLabel(pos, label, !!stack && !stack.faceDown)}
         {stack ? (
           <div
             data-drop-player={player}
@@ -277,12 +312,14 @@ export function PlayerBoard({
           count={p.life.length}
           back="yell"
           sideways
+          trigger={inspectZone("life")}
           zone="life"
         />
         <Pile
           label="エールデッキ"
           count={p.cheerDeck.length}
           back="yell"
+          trigger={inspectZone("cheerDeck")}
           zone="cheerDeck"
         />
       </div>
@@ -294,10 +331,10 @@ export function PlayerBoard({
             className={`slot${targeting ? " target-unavailable" : ""}`}
             data-oshi-player={player}
           >
-            <span className="slot-label">推し</span>
+            {slotLabel("oshi", "推し", true)}
             <CardView
               cardId={oshi.id}
-              artworkKey={game.uidToArtwork?.[p.oshiUid]}
+              artworkKey={game.uidToArtwork[p.oshiUid]}
               size="md"
               selected={selectedOshiPlayer === player}
               onClick={onOshiClick}
@@ -312,10 +349,9 @@ export function PlayerBoard({
             {
               "--back-width-units": Math.max(
                 1,
-                Math.min(p.back.length + 1, 5) +
-                  p.back.filter((st) => st.resting).length * 0.4,
+                backSlots + p.back.filter((st) => st.resting).length * 0.4,
               ),
-              "--back-gap-total": `${Math.max(0, Math.min(p.back.length + 1, 5) - 1) * 8}px`,
+              "--back-gap-total": `${Math.max(0, backSlots - 1) * 8}px`,
             } as CSSProperties
           }
         >
@@ -324,7 +360,7 @@ export function PlayerBoard({
               key={st.id}
               className={`slot${targeting ? (canSelectStack?.(player, { back: i }) ? " target-candidate" : " target-unavailable") : ""}`}
             >
-              <span className="slot-label">バック{i + 1}</span>
+              {slotLabel({ back: i }, `バック${i + 1}`, !st.faceDown)}
               <div
                 data-drop-player={player}
                 data-drop-pos={dropPosAttr({ back: i })}
@@ -354,8 +390,9 @@ export function PlayerBoard({
               </div>
             </div>
           ))}
-          {p.back.length < 5 && (
+          {showEmptyBack && (
             <div className="slot">
+              {inspectZone({ back: p.back.length })}
               <span className="slot-label">バック</span>
               <div className="slot-empty slot-ghost" />
             </div>
@@ -368,13 +405,25 @@ export function PlayerBoard({
           count={p.holoPower.length}
           back="holomen"
           sideways
+          trigger={inspectZone("holoPower")}
           zone="holoPower"
         />
-        <Pile label="デッキ" count={p.deck.length} back="holomen" zone="deck" />
+        <Pile
+          label="デッキ"
+          count={p.deck.length}
+          back="holomen"
+          trigger={inspectZone("deck")}
+          zone="deck"
+        />
         <ArchivePile
           game={game}
           archive={p.archive}
-          onOpen={() => onArchiveClick(player)}
+          onOpen={() =>
+            onInspect
+              ? onInspect({ player, zone: "archive" })
+              : onArchiveClick(player)
+          }
+          inspectLabel={onInspect ? `${p.name}のアーカイブ` : undefined}
           actionClassFor={actionClassFor}
         />
       </div>
@@ -387,6 +436,7 @@ function Pile({
   count,
   back,
   sideways,
+  trigger,
   zone,
 }: {
   label: string;
@@ -394,10 +444,12 @@ function Pile({
   back: "holomen" | "yell";
   /** 公式プレイマットで横向きに置かれる山 (ライフ・ホロパワー) */
   sideways?: boolean;
+  trigger?: React.ReactNode;
   zone?: "deck" | "holoPower" | "life" | "cheerDeck";
 }) {
   return (
     <div className="pile" data-zone={zone}>
+      {trigger}
       <span className="slot-label">{label}</span>
       {count > 0 ? (
         <div className={sideways ? "sideways-wrap" : undefined}>
@@ -423,15 +475,17 @@ function ArchivePile({
   game,
   archive,
   onOpen,
+  inspectLabel,
   actionClassFor,
 }: {
   game: GameState;
   archive: string[];
   onOpen: () => void;
+  inspectLabel?: string;
   actionClassFor: (uid: string) => string | undefined;
 }) {
   const top = archive[archive.length - 1];
-  const empty = archive.length === 0;
+  const empty = archive.length === 0 && !inspectLabel;
   return (
     <div
       className={`pile${empty ? "" : " pile-clickable"}`}
@@ -439,7 +493,7 @@ function ArchivePile({
       onClick={empty ? undefined : onOpen}
       role={empty ? undefined : "button"}
       tabIndex={empty ? undefined : 0}
-      aria-label={`アーカイブ ${archive.length}枚を表示`}
+      aria-label={inspectLabel ?? `アーカイブ ${archive.length}枚を表示`}
       onKeyDown={(event) => {
         if (!empty && (event.key === "Enter" || event.key === " ")) {
           event.preventDefault();
@@ -452,7 +506,7 @@ function ArchivePile({
       {top ? (
         <CardView
           cardId={game.uidToCard[top]}
-          artworkKey={game.uidToArtwork?.[top]}
+          artworkKey={game.uidToArtwork[top]}
           size="sm"
           animationUid={top}
           animationZone="archive"
@@ -499,6 +553,7 @@ function StackView({
   droppable?: boolean;
   actionClassFor: (uid: string) => string | undefined;
 }) {
+  const clock = useAnimationClock();
   const topCardId = game.uidToCard[stack.cards[0]];
   const card =
     !stack.faceDown && topCardId && topCardId !== "hidden"
@@ -535,12 +590,8 @@ function StackView({
       return;
 
     setRevealing(true);
-    const timer = window.setTimeout(
-      () => setRevealing(false),
-      STACK_REVEAL_DURATION,
-    );
-    return () => window.clearTimeout(timer);
-  }, [stack.id, stack.faceDown]);
+    return clock.after(() => setRevealing(false), STACK_REVEAL_DURATION);
+  }, [stack.id, stack.faceDown, clock]);
 
   useLayoutEffect(() => {
     const previous = previousOrientationRef.current;
@@ -559,12 +610,11 @@ function StackView({
     }
 
     setOrientationMotion(stack.resting ? "to-rest" : "to-active");
-    const timer = window.setTimeout(
+    return clock.after(
       () => setOrientationMotion(null),
       STACK_ORIENTATION_DURATION,
     );
-    return () => window.clearTimeout(timer);
-  }, [stack.id, stack.faceDown, stack.resting]);
+  }, [stack.id, stack.faceDown, stack.resting, clock]);
 
   const topActionClass = actionClassFor(stack.cards[0]);
   const stackActionPending =
@@ -592,7 +642,7 @@ function StackView({
           <div className="stack-action-underlay" aria-hidden="true">
             <CardView
               cardId={game.uidToCard[bloomUnderlayUid]}
-              artworkKey={game.uidToArtwork?.[bloomUnderlayUid]}
+              artworkKey={game.uidToArtwork[bloomUnderlayUid]}
               faceDown={stack.faceDown}
               size="md"
               resting={stack.resting}
@@ -601,7 +651,7 @@ function StackView({
         )}
         <CardView
           cardId={topCardId}
-          artworkKey={game.uidToArtwork?.[stack.cards[0]]}
+          artworkKey={game.uidToArtwork[stack.cards[0]]}
           faceDown={cardHidden}
           size="md"
           selected={selected}
@@ -620,8 +670,8 @@ function StackView({
               onCardPreview(
                 card.id,
                 stack.supports.map((uid) => game.uidToCard[uid]),
-                game.uidToArtwork?.[stack.cards[0]],
-                stack.supports.map((uid) => game.uidToArtwork?.[uid]),
+                game.uidToArtwork[stack.cards[0]],
+                stack.supports.map((uid) => game.uidToArtwork[uid]),
               )
             }
           />
@@ -632,7 +682,7 @@ function StackView({
               <div className="stack-reveal-face stack-reveal-front">
                 <CardView
                   cardId={card.id}
-                  artworkKey={game.uidToArtwork?.[stack.cards[0]]}
+                  artworkKey={game.uidToArtwork[stack.cards[0]]}
                   size="md"
                   resting={stack.resting}
                 />
@@ -647,7 +697,7 @@ function StackView({
           <div className="support-chips" aria-hidden={stackActionPending}>
             {stack.supports.map((uid, i) => {
               const c = getCard(game.uidToCard[uid]);
-              const url = cardImageUrl(c.id, game.uidToArtwork?.[uid]);
+              const url = cardImageUrl(c.id, game.uidToArtwork[uid]);
               return (
                 <img
                   key={uid}
@@ -676,6 +726,7 @@ function StackView({
       {!cardHidden && (
         <div className="stack-badges" aria-hidden={stackActionPending}>
           <HpBar
+            key={stack.id}
             current={remainingHp}
             max={maxHp}
             damageDelay={hpDamageDelay}
@@ -693,6 +744,7 @@ function StackView({
       )}
       {!cardHidden && stack.yells.length > 0 && (
         <YellDots
+          key={stack.id}
           game={game}
           yells={stack.yells}
           actionClassFor={actionClassFor}
@@ -740,12 +792,12 @@ function YellDots({
   actionClassFor: (uid: string) => string | undefined;
   hidden: boolean;
 }) {
+  const clock = useAnimationClock();
   const containerRef = useRef<HTMLDivElement>(null);
   const previousOffsetsRef = useRef(
     new Map<string, { left: number; top: number }>(),
   );
   const mergeStartsRef = useRef<YellMergeStart[] | null>(null);
-  const timersRef = useRef<number[]>([]);
 
   const settledUids = yells.filter(
     (uid) => !actionClassFor(uid)?.includes("card-action-pending"),
@@ -813,8 +865,7 @@ function YellDots({
   // (その間に値が変わればクリーンアップでキャンセルされる) 誤発動を防ぐ
   useEffect(() => {
     if (collapsed || !shouldGroup) return;
-    const timer = window.setTimeout(() => {
-      timersRef.current = timersRef.current.filter((t) => t !== timer);
+    return clock.after(() => {
       const container = containerRef.current;
       if (
         container &&
@@ -833,12 +884,7 @@ function YellDots({
       }
       setCollapsed(true);
     }, 0);
-    timersRef.current.push(timer);
-    return () => {
-      window.clearTimeout(timer);
-      timersRef.current = timersRef.current.filter((t) => t !== timer);
-    };
-  }, [collapsed, game, settledCount, shouldGroup]);
+  }, [collapsed, game, settledCount, shouldGroup, clock]);
 
   // まとめ表示へ切り替わった直後: 覚えた位置からまとめドットの位置へ合体するゴーストを飛ばす
   useLayoutEffect(() => {
@@ -863,33 +909,28 @@ function YellDots({
         };
       }),
     );
-    const mergeTimer = window.setTimeout(() => {
-      timersRef.current = timersRef.current.filter((t) => t !== mergeTimer);
+    let cancelReveal: (() => void) | undefined;
+    const cancelMerge = clock.after(() => {
       setGhosts(null);
       setRevealing(true);
-      const revealTimer = window.setTimeout(() => {
-        timersRef.current = timersRef.current.filter((t) => t !== revealTimer);
+      cancelReveal = clock.after(() => {
         setRevealing(false);
       }, YELL_REVEAL_DURATION);
-      timersRef.current.push(revealTimer);
     }, YELL_MERGE_DURATION);
-    timersRef.current.push(mergeTimer);
-  }, [collapsed]);
+    return () => {
+      cancelMerge();
+      cancelReveal?.();
+    };
+  }, [collapsed, clock]);
 
   // エールが減って条件を満たさなくなったら展開表示へ戻す
   useEffect(() => {
     if (collapsed && !shouldStayGrouped) {
       setCollapsed(false);
       setGhosts(null);
+      setRevealing(false);
     }
   }, [collapsed, shouldStayGrouped]);
-
-  useEffect(
-    () => () => {
-      for (const timer of timersRef.current) window.clearTimeout(timer);
-    },
-    [],
-  );
 
   if (collapsed) {
     const visibleUids = settledUids.length > 0 ? settledUids : yells;
@@ -947,7 +988,7 @@ function YellDots({
               {
                 left: ghost.left,
                 top: ghost.top,
-                background: yellDotColor(game, ghost.uid),
+                background: ghost.color,
                 "--yell-merge-dx": `${ghost.dx}px`,
                 "--yell-merge-dy": `${ghost.dy}px`,
               } as CSSProperties

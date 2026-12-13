@@ -57,6 +57,7 @@ export {
   isDamageImmune,
   isSpecialImmune,
   isArtImmune,
+  stackMatchesFilter,
   batonCostOf,
   availableArts,
   stackColors,
@@ -66,6 +67,7 @@ export {
   cardMatchesFilter,
   evalCond,
   targetCandidates,
+  turnEffectActive,
 } from "./engine/conditions";
 export {
   createGame,
@@ -101,6 +103,8 @@ export {
   effectPickCardSelectionError,
   resolveEffectPickCard,
   resolveEffectAttach,
+  effectAttachTargetEntries,
+  sharedAttachmentPrompts,
   resolveAnimationDelay,
   resolveDeclareDice,
   resolveJankenHand,

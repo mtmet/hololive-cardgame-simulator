@@ -54,7 +54,7 @@ const handleRequest = (request: AiWorkerRequest) => {
 };
 
 // カードデータ (静的JSONのfetch) が揃うまでの依頼は順序を保って保留する。
-// 読み込みに失敗した場合もplan依頼へ必ず応答し、UI側の軽量Worker復旧を起動する。
+// 読み込みに失敗した場合もplan依頼へ必ず応答し、UI側へ原因を知らせる。
 let cardsLoaded = false;
 let cardsLoadError: string | null = null;
 const queued: AiWorkerRequest[] = [];

@@ -12,12 +12,6 @@ export interface SavedDeck {
 
 type DeckStorage = Pick<Storage, "getItem" | "setItem">;
 
-function storageOrNull(storage?: DeckStorage): DeckStorage | null {
-  if (storage) return storage;
-  if (typeof window === "undefined") return null;
-  return window.localStorage;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -115,13 +109,21 @@ function normalizeArtworks(
 function normalizeSavedDeck(value: unknown): SavedDeck | null {
   if (!isRecord(value) || !isRecord(value.deck)) return null;
   const id = typeof value.id === "string" ? value.id.trim() : "";
-  const updatedAt = Number(value.updatedAt);
+  const updatedAt = value.updatedAt;
   const name =
     typeof value.deck.name === "string" ? value.deck.name.trim() : "";
   const oshiId = typeof value.deck.oshiId === "string" ? value.deck.oshiId : "";
   const main = normalizeCounts(value.deck.main, "main");
   const cheer = normalizeCounts(value.deck.cheer, "cheer");
-  if (!id || !name || !main || !cheer || !Number.isFinite(updatedAt))
+  if (
+    !id ||
+    !name ||
+    !main ||
+    !cheer ||
+    typeof updatedAt !== "number" ||
+    !Number.isSafeInteger(updatedAt) ||
+    updatedAt < 0
+  )
     return null;
   try {
     if (getCard(oshiId).cardType !== "oshi") return null;
@@ -141,42 +143,43 @@ function normalizeSavedDeck(value: unknown): SavedDeck | null {
   return { id, deck, updatedAt };
 }
 
-/** 壊れたデータや旧カードIDを含むレコードを除外して読み込む。 */
-export function loadSavedDecks(storage?: DeckStorage): SavedDeck[] {
+/** 未保存は空の一覧とし、形式が壊れた一覧はエラーとして扱う。 */
+export function loadSavedDecks(
+  storage: DeckStorage = window.localStorage,
+): SavedDeck[] {
+  const raw = storage.getItem(SAVED_DECKS_STORAGE_KEY);
+  if (raw === null) return [];
+  const invalid = () =>
+    new Error(
+      "保存デッキの形式が不正です。ブラウザのストレージ設定で保存デッキを確認してください。",
+    );
+  let parsed: unknown;
   try {
-    const source = storageOrNull(storage);
-    if (!source) return [];
-    const raw = source.getItem(SAVED_DECKS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const decks: SavedDeck[] = [];
-    for (const value of parsed) {
-      const saved = normalizeSavedDeck(value);
-      if (!saved || seen.has(saved.id)) continue;
-      seen.add(saved.id);
-      decks.push(saved);
-    }
-    return decks;
+    parsed = JSON.parse(raw);
   } catch {
-    return [];
+    throw invalid();
   }
+  if (!Array.isArray(parsed)) throw invalid();
+  const seen = new Set<string>();
+  return parsed.map((value) => {
+    const saved = normalizeSavedDeck(value);
+    if (!saved || seen.has(saved.id)) throw invalid();
+    seen.add(saved.id);
+    return saved;
+  });
 }
 
 export function saveSavedDecks(
   decks: SavedDeck[],
-  storage?: DeckStorage,
+  storage: DeckStorage = window.localStorage,
 ): void {
-  const destination = storageOrNull(storage);
-  if (!destination) throw new Error("ローカルストレージを利用できませんでした");
-  destination.setItem(SAVED_DECKS_STORAGE_KEY, JSON.stringify(decks));
+  storage.setItem(SAVED_DECKS_STORAGE_KEY, JSON.stringify(decks));
 }
 
 export function createSavedDeckId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto)
-    return crypto.randomUUID();
-  return `deck-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
 }
 
 // ------------------------------------------------------------
@@ -243,13 +246,11 @@ function readDeckCandidate(
 ): { deck?: DeckList; errors: string[] } {
   if (!isRecord(value))
     return { errors: [`${label}: デッキの形式ではありません`] };
-  // 保存領域のバックアップ ({deck: {...}} 形式) も受け付ける
-  const source = isRecord(value.deck) ? value.deck : value;
   const errors: string[] = [];
-  const name = typeof source.name === "string" ? source.name.trim() : "";
+  const name = typeof value.name === "string" ? value.name.trim() : "";
   const shown = name ? `「${name}」` : label;
   if (!name) errors.push(`${label}: デッキ名 (name) がありません`);
-  const oshiId = typeof source.oshiId === "string" ? source.oshiId : "";
+  const oshiId = typeof value.oshiId === "string" ? value.oshiId : "";
   if (!oshiId) {
     errors.push(`${shown}: 推しホロメン (oshiId) がありません`);
   } else {
@@ -262,10 +263,10 @@ function readDeckCandidate(
       );
     }
   }
-  const main = readCounts(source.main, "main", shown, errors);
-  const cheer = readCounts(source.cheer, "cheer", shown, errors);
+  const main = readCounts(value.main, "main", shown, errors);
+  const cheer = readCounts(value.cheer, "cheer", shown, errors);
   if (!main || !cheer || errors.length > 0) return { errors };
-  const artworks = normalizeArtworks(source.artworks, oshiId, main, cheer);
+  const artworks = normalizeArtworks(value.artworks, oshiId, main, cheer);
   if (artworks === null)
     return { errors: [`${shown}: カード画像の指定が不正です`] };
   const deck: DeckList = {

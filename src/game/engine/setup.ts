@@ -75,6 +75,10 @@ export function createGame(
   };
 
   const s: GameState = {
+    matchId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join(""),
+    startedAt: Date.now(),
     rev: 1,
     phase: "setup",
     turn: 0,
@@ -181,6 +185,7 @@ export function resolveMulligan(
   // 過去の保存・操作から辞退が届いた場合も、必須の引き直しを省略しない。
   if (redraw || required) {
     const redrawnHand = redrawHand(s, pid);
+    // Q120: 最初の引き直しがDebut不在による必須か任意かは相手へ公開しない。
     logMulliganRedraw(
       s,
       pid,
@@ -188,6 +193,7 @@ export function resolveMulligan(
         ? "手札にDebutホロメンがないため非公開で引き直しました (最初の引き直し・ペナルティなし)"
         : "手札を引き直しました (任意の引き直し)",
       redrawnHand,
+      "手札を引き直しました",
     );
     p.voluntaryMulliganDone = true;
   }
@@ -257,14 +263,13 @@ export function resolvePlaceBackOne(
   const p = s.players[pid];
   if (stageCount(p) >= 6)
     throw new Error("ステージに置けるホロメンは合計6人までです");
-  if (p.back.length >= 5) throw new Error("バックポジションは5枠までです");
+  if (!p.hand.includes(handUid)) throw new Error("手札にないカードです");
   const c = cardOf(s, handUid);
   if (
     c.cardType !== "holomen" ||
     (c.bloomLevel !== "Debut" && c.bloomLevel !== "Spot")
   )
     throw new Error("バックに置けるのはDebutかSpotのホロメンだけです");
-  if (!p.hand.includes(handUid)) throw new Error("手札にないカードです");
   p.hand = p.hand.filter((u) => u !== handUid);
   const st = newStack(s, handUid, 0);
   st.faceDown = true;
@@ -320,6 +325,19 @@ function afterSetupPrompt(s: GameState, controller: PlayerId) {
     const oshi = cardOf(s, p.oshiUid) as OshiCard;
     // 上から1枚ずつ置くため、最後に置いたカードがライフの一番上になる。
     p.life = p.cheerDeck.splice(0, oshi.life).reverse();
+  }
+  // 両者のライフを置いた後、開始前の推しステージスキルを処理する（Q777）。
+  for (const p of s.players) {
+    const oshi = cardOf(s, p.oshiUid) as OshiCard;
+    if (oshi.stageOshiSkill?.name === "知識あふれる文化人") {
+      const cards = p.deck.splice(0, 10);
+      for (const uid of cards) p.holoPower.unshift(uid);
+      log(
+        s,
+        null,
+        `推しステージスキル「知識あふれる文化人」で${cards.length}枚をホロパワーにしました`,
+      );
+    }
   }
   log(s, null, "両プレイヤーの配置が完了しました。LIVE START!");
   // 演出待ちが無効 (ヘッドレス) なら開始演出プロンプトを挟まず即開始する

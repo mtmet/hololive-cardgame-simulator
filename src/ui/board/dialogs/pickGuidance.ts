@@ -12,19 +12,57 @@ type PickGuidance = {
   notes: string[];
 };
 
-const PICK_DESTINATION_TITLES: Record<EffectPickPrompt["dest"], string> = {
-  hand: "手札に加えるカードを選択",
-  stage: "バックに出すカードを選択",
-  cheerDeck: "エールデッキに戻すカードを選択",
-  deck: "デッキに戻すカードを選択",
-  deckBottom: "デッキの下に戻すカードを選択",
-  deckTop: "デッキの上に戻すカードを選択",
-  cheerAssign: "ホロメンに送るエールを選択",
-  attach: "ホロメンに付けるカードを選択",
-  holoPower: "ホロパワーにするカードを選択",
-  archive: "アーカイブするカードを選択",
-  bloom: "Bloomするカードを選択",
+const pickSubjects: Record<EffectPickPrompt["dest"], string> = {
+  hand: "手札に加えるカード",
+  stage: "バックに出すカード",
+  cheerDeck: "エールデッキに戻すカード",
+  deck: "デッキに戻すカード",
+  deckBottom: "デッキの下に戻すカード",
+  deckTop: "デッキの上に戻すカード",
+  cheerAssign: "ホロメンに送るエール",
+  attach: "ホロメンに付けるカード",
+  holoPower: "ホロパワーにするカード",
+  archive: "アーカイブするカード",
+  bloom: "Bloomするカード",
 };
+
+function orderOnlyZoneLabel(from: EffectPickPrompt["from"]): string {
+  return from === "cheer"
+    ? "エールデッキ"
+    : from === "holo"
+      ? "ホロパワー"
+      : "デッキ";
+}
+
+export function pickSubject(prompt: EffectPickPrompt) {
+  if (prompt.orderOnly)
+    return `${orderOnlyZoneLabel(prompt.from)}の${prompt.orderOnly === "bottom" ? "下" : "上"}に戻すカード`;
+  return prompt.revealThenPick ? "公開するカード" : pickSubjects[prompt.dest];
+}
+
+export function targetEffectLabel(
+  prompt: Extract<Prompt, { type: "effectTarget" }>,
+) {
+  if (prompt.apply.t === "special") return `特殊ダメージ${prompt.apply.dmg}`;
+  if (prompt.apply.t === "bind") return prompt.ctx.label || "効果";
+  return {
+    heal: "HP回復",
+    turnArtPlus: "アーツ強化",
+    setHp: "残りHPの変更",
+    turnAllColors: "全色の付与",
+    swapCenter: "センターとの交代",
+    swapCollab: "コラボとの交代",
+    moveToCollab: "コラボへの移動",
+    activate: "アクティブにする効果",
+    rest: "お休みにする効果",
+    down: "ダウン",
+    changeArtTarget: "アーツの対象変更",
+    toDeckBottom: "デッキの下に戻す効果",
+    devolve: "Debutホロメンに戻す効果",
+    turnNoSwitch: "移動・交代の制限",
+    turnCostMod: "コスト変更",
+  }[prompt.apply.t];
+}
 
 function pickCountLabel(prompt: EffectPickPrompt): string {
   if (prompt.zeroOrMin !== undefined)
@@ -57,6 +95,8 @@ function cardFilterLabel(filter: CardFilter): string {
   const qualifiers: string[] = [];
 
   if (filter.bloomLevel) qualifiers.push(filter.bloomLevel);
+  if (filter.excludeBloomLevel)
+    qualifiers.push(`${filter.excludeBloomLevel}以外`);
   if (filter.minBloom) qualifiers.push(`${filter.minBloom}以上`);
   if (filter.color)
     qualifiers.push(filter.color === "無" ? "無色" : `${filter.color}色`);
@@ -76,6 +116,9 @@ function cardFilterLabel(filter: CardFilter): string {
   if (filter.unlimitedOnly) qualifiers.push("デッキ投入枚数に上限がない");
   if (filter.hasGift) qualifiers.push("ギフト持ち");
   if (filter.hasCollabEffect) qualifiers.push("コラボエフェクト持ち");
+  if (filter.hasBloomEffect) qualifiers.push("ブルームエフェクト持ち");
+  if (filter.batonCost !== undefined)
+    qualifiers.push(`バトンタッチに必要な無色が${filter.batonCost}`);
   if (filter.sameNameAs === "oshi")
     qualifiers.push("推しホロメンと同じカード名");
   if (filter.sameNameAs === "collab")
@@ -116,6 +159,8 @@ function pickSourceLabel(prompt: EffectPickPrompt, seat: PlayerId): string {
 }
 
 function pickDestinationResult(prompt: EffectPickPrompt): string {
+  if (prompt.orderOnly)
+    return `選んだ順に${orderOnlyZoneLabel(prompt.from)}の${prompt.orderOnly === "bottom" ? "下" : "上"}に戻します。`;
   switch (prompt.dest) {
     case "hand":
       return "選んだカードを手札に加えます。";
@@ -131,8 +176,16 @@ function pickDestinationResult(prompt: EffectPickPrompt): string {
       return "選んだカードをデッキの上に戻します。";
     case "cheerAssign":
       return "選択後、エール1枚ごとに送るホロメンを選びます。";
-    case "attach":
-      return "選択後、カード1枚ごとに付けるホロメンを選びます。付けられる対象がいないカードはアーカイブされます。";
+    case "attach": {
+      const staysInOrigin =
+        prompt.from === "deck" ||
+        prompt.from === "archive" ||
+        prompt.from === "hand" ||
+        prompt.from === "stageSupports";
+      return staysInOrigin
+        ? "選択後、カード1枚ごとに付けるホロメンを選びます。付けられる対象がいないカードは元の領域に残ります。"
+        : "選択後、カード1枚ごとに付けるホロメンを選びます。付けられる対象がいないカードはアーカイブされます。";
+    }
     case "holoPower":
       return "選んだカードを裏向きでホロパワーにします。";
     case "archive":
@@ -198,9 +251,7 @@ export function pickGuidance(
           : "";
 
   return {
-    title: prompt.revealThenPick
-      ? "公開するカードを選択"
-      : PICK_DESTINATION_TITLES[prompt.dest],
+    title: `${pickSubject(prompt)}を選択`,
     count,
     selection: `${pickSourceLabel(prompt, seat)}から、${condition}を${count}選んでください。`,
     result: prompt.revealThenPick

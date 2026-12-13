@@ -34,8 +34,15 @@ const MIME: Record<string, string> = {
 
 const server = createServer(async (req, res) => {
   try {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const pathname = decodeURIComponent(url.pathname);
+    let pathname: string;
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("bad request");
+      return;
+    }
     const target = pathname.endsWith("/") ? `${pathname}index.html` : pathname;
     const filePath = normalize(join(root, target));
     // 前方一致だけだと dist と同じ接頭辞のディレクトリ (dist-old 等) を配信しうる。
@@ -47,14 +54,9 @@ const server = createServer(async (req, res) => {
     }
     const ext = extname(filePath).toLowerCase();
     try {
-      const body = await readFile(
-        ext === "" ? join(root, "index.html") : filePath,
-      );
+      const body = await readFile(filePath);
       res.writeHead(200, {
-        "content-type":
-          ext === ""
-            ? MIME[".html"]
-            : (MIME[ext] ?? "application/octet-stream"),
+        "content-type": MIME[ext] ?? "application/octet-stream",
         "cache-control": cacheControlForExtension(ext),
       });
       res.end(body);

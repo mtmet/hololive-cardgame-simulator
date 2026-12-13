@@ -5,15 +5,24 @@
 import type { GameAction } from "../actions";
 import type { DeckList } from "../types";
 
-/**
- * 難易度。
- * - easy:   等確率行動 (フルゲームfuzzにも使う)
- * - normal: 最低限のルールベース (探索・評価関数なし)
- * - hard:   評価関数 (determinize + 1手読み)
- * - expert: 情報集合モンテカルロ木探索 (PUCT + プレイアウト)
- * - master: 候補を比較選抜する情報集合木探索
- */
-export type AiLevel = "easy" | "normal" | "hard" | "expert" | "master";
+/** CPU対戦の設定画面での表示順。 */
+export const AI_LEVELS = [
+  "master",
+  "expert",
+  "hard",
+  "normal",
+  "easy",
+] as const;
+export type AiLevel = (typeof AI_LEVELS)[number];
+
+export function isAiLevel(value: unknown): value is AiLevel {
+  return AI_LEVELS.some((level) => level === value);
+}
+
+export function parseAiLevel(value: string): AiLevel {
+  if (isAiLevel(value)) return value;
+  throw new Error(`未対応のCPU難易度: ${value} (${AI_LEVELS.join(", ")})`);
+}
 
 export interface AiOptions {
   level: AiLevel;
@@ -23,10 +32,10 @@ export interface AiOptions {
    */
   rng: () => number;
   /**
-   * 相手が使用しているデッキリスト (既知の場合)。determinizeの非公開領域
+   * 探索に必要な相手のデッキリスト。determinizeの非公開領域
    * 再構成に使う。デッキ順・手札の中身までは知らない。
    */
-  opponentDeck?: DeckList | null;
+  opponentDeck?: DeckList;
 }
 
 export interface PlannedMove {

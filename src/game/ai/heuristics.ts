@@ -214,7 +214,7 @@ function readyFrontArts(
 ): ArtData[] {
   return availableArts(s, stack).filter(
     (art) =>
-      canPayArtCost(s, stack, art.cost, art.description) &&
+      canPayArtCost(s, stack, art.cost, art.description, art.name) &&
       artGateError(s, pid, stack, pos, art) === null &&
       legalArtTargets(s, pid, stack, art).length > 0,
   );
@@ -228,22 +228,24 @@ function readyFrontArts(
 function attackTempo(s: GameState, pid: PlayerId): number {
   if (
     s.phase !== "playing" ||
+    (s.step === "main" && s.turn === 1) ||
     s.turnPlayer !== pid ||
     (s.step !== "main" && s.step !== "performance") ||
     s.prompts.length > 0
   )
     return 0;
   const enemy = s.players[(1 - pid) as PlayerId];
-  if (!enemy.center) return 25_000;
+  if (!enemy.center && !enemy.collab && enemy.back.length === 0) return 25_000;
 
   // 通常アーツはセンターだけでなくコラボも対象にできる。旧評価は
   // センター固定だったため、瀕死のコラボを落としてライフを詰める手を
   // 応手探索が過小評価していた。バックは対象拡張条件が複雑なので、
   // ここでは前列2か所のうち、挑発などの対象制限を満たす相手だけを評価する。
   const targets = [
-    { pos: "center" as const, stack: enemy.center },
+    ...(enemy.center ? [{ pos: "center" as const, stack: enemy.center }] : []),
     ...(enemy.collab ? [{ pos: "collab" as const, stack: enemy.collab }] : []),
   ];
+  if (targets.length === 0) return 0;
 
   const p = s.players[pid];
   let total = 0;
@@ -330,7 +332,8 @@ function handQuality(s: GameState, p: PlayerState): number {
       total +=
         card.bloomLevel === "Debut" || card.bloomLevel === "Spot"
           ? HAND_CARD.playable
-          : stageNames.has(card.name)
+          : stageNames.has(card.name) ||
+              card.extraNames.some((extra) => stageNames.has(extra))
             ? HAND_CARD.bloomable
             : HAND_CARD.deadBloom;
     else if (card.cardType === "support") total += HAND_CARD.support;
@@ -409,8 +412,7 @@ function sideScore(
  * seat視点の盤面評価 (自分スコア − 相手スコア)。
  * 探索AIが「候補手を適用した後の状態」同士を比較するために使う。
  * determinize済み状態を前提とし、非公開のデッキ・ライフは枚数だけを見る。
- * 手札は分かる範囲で質を数える (自分の手札は正体既知。相手の手札は
- * determinizeのプレースホルダ = 公開領域から推定した同アーキタイプの近似)。
+ * 自分の手札は観測した内容を評価し、相手の手札はデッキの残りからサンプリングした内容を評価する。
  */
 export function evaluate(
   s: GameState,

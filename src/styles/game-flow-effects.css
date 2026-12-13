@@ -1,49 +1,36 @@
-/* 対戦進行の演出。背景・装飾・文字を同じパレットで管理する。
-   表示時間は GameFlowEffects.tsx の各 EFFECT_DURATION と対応する。 */
+/* 表示時間は GameFlowEffects.tsx の各 EFFECT_DURATION と揃える。 */
 .game-flow-fx-layer {
   position: fixed;
   z-index: 230;
   inset: 0;
   overflow: hidden;
   pointer-events: none;
+  font-family: "Segoe UI", "Meiryo", sans-serif;
 }
-
 .game-flow-fx-live-start,
 .game-flow-fx-turn,
 .game-flow-fx-result {
-  --flow-color: 7, 157, 194;
-  --flow-accent: 105, 200, 220;
-  --flow-ink: #007a9b;
-  --flow-surface: 239, 249, 253;
   --flow-duration: 1900ms;
+  --light: #66fffe;
+  --deep: #1754cf;
   position: absolute;
   inset: 0;
   isolation: isolate;
+  display: grid;
+  place-items: center;
+  text-align: center;
 }
-
 .game-flow-fx-live-start-veil,
 .game-flow-fx-result-veil {
   position: absolute;
   inset: 0;
-  background:
-    radial-gradient(
-      ellipse at center,
-      #ffffffeb,
-      rgba(var(--flow-surface), 0.86) 58%,
-      rgba(var(--flow-surface), 0.6)
-    ),
-    linear-gradient(120deg, rgba(var(--flow-color), 0.05), transparent 65%);
-  opacity: 0;
+  background: radial-gradient(
+    ellipse at 50% 47%,
+    #273c8bd9,
+    #101742e6 64%,
+    #050a25e6
+  );
   animation: flow-veil var(--flow-duration) ease both;
-}
-
-/* LIVE START: 淡い多色のライトを白い盤面へ重ねる。移動とフェードの時間は分ける。 */
-.game-flow-fx-live-start {
-  --light-cyan: 7, 157, 194;
-  --light-pink: 221, 112, 169;
-  --light-purple: 145, 122, 213;
-  --light-mint: 68, 173, 147;
-  --light-sweep-duration: 1600ms;
 }
 .game-flow-fx-live-start-moving-lights,
 .game-flow-fx-result-particles {
@@ -51,545 +38,431 @@
   inset: 0;
   overflow: hidden;
 }
-.game-flow-fx-live-start-moving-lights > i {
-  --light-color: var(--light-cyan);
-  --light-x: 8%;
-  --light-start: -14deg;
-  --light-end: 18deg;
+.game-flow-fx-live-start-moving-lights i {
   position: absolute;
-  top: -5%;
-  left: var(--light-x);
-  width: clamp(100px, 18vw, 240px);
-  height: 110%;
+  top: 0;
+  left: var(--x);
+  width: 22%;
+  height: 130%;
   background: linear-gradient(
     180deg,
-    rgba(var(--light-color), 0.22),
-    rgba(var(--light-color), 0.07) 65%,
-    transparent
+    #ffffffdf,
+    var(--beam, #56efff9e) 42%,
+    transparent 83%
   );
-  clip-path: polygon(48% 0, 52% 0, 100% 100%, 0 100%);
-  transform-origin: 50% 0;
-  opacity: 0;
-  animation:
-    flow-light-fade var(--flow-duration) ease-in-out both,
-    flow-light-sweep var(--light-sweep-duration) ease-in-out both;
+  transform-origin: top center;
+  clip-path: polygon(47% 0, 53% 0, 100% 100%, 0 100%);
+  animation: stage-scan var(--flow-duration) cubic-bezier(0.3, 0.05, 0.27, 1)
+    both;
 }
-.game-flow-fx-live-start-moving-lights > i:nth-child(2) {
-  --light-color: var(--light-pink);
-  --light-x: 23%;
-  --light-start: 14deg;
-  --light-end: -12deg;
+.game-flow-fx-live-start-moving-lights i:nth-child(1) {
+  --x: -5%;
+  --angle: -36deg;
 }
-.game-flow-fx-live-start-moving-lights > i:nth-child(3) {
-  --light-color: var(--light-purple);
-  --light-x: 40%;
-  --light-start: -12deg;
-  --light-end: 8deg;
+.game-flow-fx-live-start-moving-lights i:nth-child(2) {
+  --x: 10%;
+  --angle: -16deg;
+  --beam: #9473ffe0;
 }
-.game-flow-fx-live-start-moving-lights > i:nth-child(4) {
-  --light-color: var(--light-mint);
-  --light-x: 60%;
-  --light-start: 12deg;
-  --light-end: -8deg;
+.game-flow-fx-live-start-moving-lights i:nth-child(3) {
+  --x: 28%;
+  --angle: 21deg;
+  --beam: #73b3ffab;
 }
-.game-flow-fx-live-start-moving-lights > i:nth-child(5) {
-  --light-x: 77%;
-  --light-start: -14deg;
-  --light-end: 12deg;
+.game-flow-fx-live-start-moving-lights i:nth-child(4) {
+  --x: 50%;
+  --angle: -21deg;
 }
-.game-flow-fx-live-start-moving-lights > i:nth-child(6) {
-  --light-color: var(--light-pink);
-  --light-x: 92%;
-  --light-start: 14deg;
-  --light-end: -18deg;
+.game-flow-fx-live-start-moving-lights i:nth-child(5) {
+  --x: 67%;
+  --angle: 16deg;
+  --beam: #df8cffc9;
+}
+.game-flow-fx-live-start-moving-lights i:nth-child(6) {
+  --x: 84%;
+  --angle: 36deg;
+  --beam: #aca3ffbe;
 }
 .game-flow-fx-live-start-floor {
   position: absolute;
-  left: 50%;
-  bottom: -8%;
-  width: min(94vw, 980px);
+  bottom: 2%;
+  width: 95%;
   height: 30%;
   border-radius: 50%;
-  background: radial-gradient(
-    ellipse,
-    rgba(var(--flow-accent), 0.13),
-    transparent 70%
-  );
-  transform: translateX(-50%);
-  animation: flow-veil var(--flow-duration) ease both;
+  background: radial-gradient(ellipse, #42faff55, transparent 66%);
+  animation: flow-veil var(--flow-duration) both;
 }
-.game-flow-fx-live-start-floor > i {
-  --light-color: var(--light-cyan);
+.game-flow-fx-live-start-floor i {
   position: absolute;
-  left: 18%;
-  bottom: 24%;
-  width: 28%;
-  height: 30%;
+  inset: 0;
   border-radius: 50%;
-  background: radial-gradient(
-    ellipse,
-    rgba(var(--light-color), 0.1),
-    transparent 68%
-  );
+  border: 2px solid #8bfffa95;
+  animation: stage-ripple var(--flow-duration) both;
 }
-.game-flow-fx-live-start-floor > i:nth-child(2) {
-  --light-color: var(--light-pink);
-  left: 38%;
+.game-flow-fx-live-start-floor i:nth-child(2) {
+  inset: 12%;
 }
-.game-flow-fx-live-start-floor > i:nth-child(3) {
-  --light-color: var(--light-mint);
-  left: 58%;
+.game-flow-fx-live-start-floor i:nth-child(3) {
+  inset: 29%;
 }
 .game-flow-fx-live-start-beams,
 .game-flow-fx-result-rays {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  width: max(640px, 94vw);
+  width: max(780px, 120vw);
   aspect-ratio: 1;
   background: repeating-conic-gradient(
     from 5deg,
-    rgba(var(--flow-color), 0.08) 0deg 2deg,
-    transparent 2deg 22deg
+    var(--light) 0deg 1deg,
+    transparent 1deg 8deg,
+    var(--light) 9deg 13deg,
+    transparent 13deg 29deg
   );
-  mask-image: radial-gradient(
-    circle,
-    transparent 8%,
-    #000 25%,
-    transparent 65%
-  );
-  opacity: 0;
-  animation: flow-rays var(--flow-duration) ease-out both;
+  mask-image: radial-gradient(ellipse, #000, transparent 65%);
+  animation: stage-rays var(--flow-duration) ease-out both;
 }
 .game-flow-fx-live-start-ring {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  width: min(56vw, 430px);
+  width: min(73vw, 65vh);
   aspect-ratio: 1;
-  border: 1px solid rgba(var(--flow-color), 0.28);
+  border: 2px solid var(--light);
   border-radius: 50%;
-  opacity: 0;
-  animation: flow-ring 1600ms ease-out 100ms both;
+  box-shadow:
+    0 0 20px #53ecff88,
+    inset 0 0 10px #6dfbff77;
+  animation: stage-ripple var(--flow-duration) ease-out both;
 }
 .game-flow-fx-live-start-ring.ring-two {
-  width: min(68vw, 560px);
-  border-color: rgba(var(--flow-accent), 0.32);
-  animation-delay: 230ms;
+  width: min(86vw, 76vh);
+  border: 2px dashed #ffffff8a;
+  box-shadow: none;
 }
-
-/* バナーは単一の白い面と細い色線で構成し、文字に暗い発光影を付けない。 */
 .game-flow-fx-live-start-banner,
 .game-flow-fx-turn-banner,
 .game-flow-fx-result-banner {
-  position: absolute;
-  left: 50%;
-  top: 50%;
+  position: relative;
+  color: white;
   display: grid;
-  width: min(92vw, 760px);
-  min-height: 174px;
-  align-content: center;
   justify-items: center;
-  gap: 10px;
-  padding: 24px 16px;
-  color: var(--flow-ink);
-  text-align: center;
-  opacity: 0;
-  animation: flow-banner var(--flow-duration) cubic-bezier(0.22, 0.7, 0.3, 1)
+  gap: 9px;
+  width: 100%;
+  padding: 22px 8px;
+  isolation: isolate;
+  animation: stage-title var(--flow-duration) cubic-bezier(0.22, 0.78, 0.3, 1)
     both;
 }
-.game-flow-fx-live-start-banner,
-.game-flow-fx-result-banner {
-  background: linear-gradient(
-    90deg,
-    #ffffff00,
-    #fffffff0 18%,
-    #fffffff0 82%,
-    #ffffff00
-  );
-}
-.game-flow-fx-live-start-banner::before,
-.game-flow-fx-live-start-banner::after,
-.game-flow-fx-result-banner::before,
-.game-flow-fx-result-banner::after {
-  content: "";
-  position: absolute;
-  left: 10%;
-  right: 10%;
-  top: 0;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(var(--flow-color), 0.45),
-    transparent
-  );
-}
-.game-flow-fx-live-start-banner::after,
-.game-flow-fx-result-banner::after {
-  top: auto;
-  bottom: 0;
-}
-.game-flow-fx-live-start-banner span,
-.game-flow-fx-turn-banner span,
-.game-flow-fx-result-banner span {
-  font-size: 11px;
-  font-weight: 750;
-  letter-spacing: 0.24em;
-  line-height: 1.4;
-}
-.game-flow-fx-live-start-banner strong,
-.game-flow-fx-turn-banner strong,
-.game-flow-fx-result-banner strong {
-  color: var(--flow-ink);
-  font-size: clamp(32px, 7.8vw, 76px);
-  font-weight: 850;
-  letter-spacing: 0.055em;
-  line-height: 1.12;
-  white-space: nowrap;
-}
-.game-flow-fx-live-start-banner small,
-.game-flow-fx-turn-banner small,
-.game-flow-fx-result-banner small {
-  max-width: 100%;
-  color: var(--muted);
-  font-size: clamp(11px, 1.3vw, 13px);
-  font-weight: 600;
-  line-height: 1.6;
+.game-flow-fx-layer :is(span, small, b) {
   overflow-wrap: anywhere;
+  max-width: min(86vw, 620px);
+  line-height: 1.45;
 }
-.game-flow-fx-live-start-banner small {
-  letter-spacing: 0.08em;
+.game-flow-fx-layer span {
+  color: var(--light);
+  font:
+    900 clamp(11px, 1.4vw, 16px) / 1.4 Arial,
+    sans-serif;
+  letter-spacing: 0.32em;
+  padding-left: 0.32em;
+}
+.game-flow-fx-layer strong {
+  font:
+    italic 1000 clamp(32px, 10vw, 116px) / 1.08 "Arial Black",
+    "Segoe UI",
+    sans-serif;
+  display: block;
+  white-space: nowrap;
+  letter-spacing: -0.055em;
+  color: white;
+  background: linear-gradient(#fff 30%, var(--light) 98%);
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  padding: 0 0.2em 0.04em 0.12em;
+  filter: drop-shadow(0 0.045em 0 var(--deep)) drop-shadow(0 8px 17px #07092799);
+}
+.game-flow-fx-layer small {
+  color: #edf5ff;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  font-size: clamp(10px, 1.2vw, 15px);
 }
 .game-flow-fx-live-start-streak,
 .game-flow-fx-turn-streak {
   position: absolute;
-  left: -65vw;
-  top: calc(50% - 88px);
-  width: 65vw;
-  height: 1px;
+  width: 75vw;
+  height: 3px;
+  rotate: -7deg;
+  top: 35%;
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(var(--flow-color), 0.5),
-    transparent
+    var(--light) 38%,
+    white,
+    transparent 96%
   );
-  opacity: 0;
-  animation: flow-streak 1150ms ease-out 180ms both;
+  box-shadow:
+    0 6px 0 #ffffff42,
+    0 -11px 0 #ffffff1c;
+  animation: stage-strike var(--flow-duration) ease-out both;
 }
-.game-flow-fx-live-start-streak.streak-two,
-.game-flow-fx-turn-streak.streak-two {
-  top: calc(50% + 88px);
-  animation-delay: 260ms;
+.game-flow-fx-layer .streak-two {
+  top: 65%;
+  rotate: 173deg;
 }
-
-/* ターン開始。背面の帯と文字は同じ色を共有し、相手の番は控えめなピンク。 */
 .game-flow-fx-turn {
   --flow-duration: 1450ms;
 }
 .game-flow-fx-turn.is-opponent {
-  --flow-color: 181, 89, 136;
-  --flow-ink: #a33568;
-  --flow-surface: 252, 241, 247;
+  --light: #e9b3ff;
+  --deep: #7a3ce1;
 }
 .game-flow-fx-turn-wash {
   position: absolute;
-  top: calc(50% - 90px);
-  left: 0;
-  right: 0;
-  height: 180px;
-  border-block: 1px solid rgba(var(--flow-color), 0.18);
+  width: 100%;
+  height: clamp(112px, 19vh, 175px);
   background: linear-gradient(
-    90deg,
-    rgba(var(--flow-surface), 0),
-    rgba(var(--flow-surface), 0.96) 15%,
-    #fffffff7 50%,
-    rgba(var(--flow-surface), 0.96) 85%,
-    rgba(var(--flow-surface), 0)
+    100deg,
+    transparent,
+    #111e4fe8 23%,
+    #10183af5 50%,
+    #17285aeb 77%,
+    transparent
   );
-  box-shadow: 0 8px 30px rgba(var(--flow-color), 0.05);
-  opacity: 0;
-  animation: flow-turn-wash var(--flow-duration) ease both;
-}
-.game-flow-fx-turn-banner {
-  width: min(92vw, 680px);
-  min-height: 180px;
-  background: none;
-  gap: 7px;
-}
-.game-flow-fx-turn-banner strong {
-  font-size: clamp(29px, 6vw, 54px);
-}
-.game-flow-fx-turn.is-opponent .game-flow-fx-turn-banner strong {
-  font-size: clamp(23px, 5.1vw, 48px);
-  letter-spacing: 0.025em;
+  border-block: 1px solid color-mix(in srgb, var(--light) 56%, transparent);
+  mask-image: linear-gradient(
+    90deg,
+    transparent,
+    black 18%,
+    black 82%,
+    transparent
+  );
+  animation: turn-reveal var(--flow-duration) ease both;
 }
 .game-flow-fx-turn-streak {
-  animation-duration: 950ms;
-  animation-delay: 100ms;
+  top: 42%;
+  height: 2px;
 }
-.game-flow-fx-turn-streak.streak-two {
-  animation-delay: 160ms;
+.game-flow-fx-turn .streak-two {
+  top: 58%;
 }
-
-/* 勝敗。勝利は金色を添えた紙吹雪、敗北・引き分けは静かに消える光。 */
+.game-flow-fx-turn-banner {
+  gap: 3px;
+  animation-name: turn-announce;
+}
+.game-flow-fx-turn-banner strong {
+  font-size: clamp(24px, min(8.7vw, 7vh), 68px);
+}
+.game-flow-fx-turn.is-opponent .game-flow-fx-turn-banner strong {
+  font-size: clamp(20px, min(7vw, 6.6vh), 62px);
+}
+.game-flow-fx-turn-banner small {
+  font-size: 12px;
+}
 .game-flow-fx-result {
   --flow-duration: 3100ms;
-  --flow-accent: 218, 178, 83;
+  --light: #ffe482;
+  --deep: #af6130;
 }
 .game-flow-fx-result.is-defeat {
-  --flow-color: 115, 141, 161;
-  --flow-accent: 168, 187, 200;
-  --flow-ink: #566c7c;
-  --flow-surface: 235, 242, 247;
+  --light: #d7ccff;
+  --deep: #5956a8;
 }
 .game-flow-fx-result.is-draw {
-  --flow-color: 108, 154, 172;
-  --flow-accent: 171, 201, 211;
-  --flow-ink: #4d7586;
-  --flow-surface: 239, 247, 249;
+  --light: #90f6fc;
+  --deep: #2488a5;
 }
-.game-flow-fx-result.is-victory .game-flow-fx-result-rays {
-  background: repeating-conic-gradient(
-    from 5deg,
-    rgba(var(--flow-accent), 0.16) 0deg 2deg,
-    transparent 2deg 20deg,
-    rgba(var(--flow-color), 0.08) 20deg 22deg,
-    transparent 22deg 40deg
-  );
-}
-.game-flow-fx-result-banner {
-  width: min(92vw, 740px);
-  min-height: 260px;
-  padding: 30px 18px;
-  gap: 12px;
-}
-.game-flow-fx-result-banner strong {
-  font-size: clamp(44px, 10vw, 100px);
-}
-.game-flow-fx-result-banner b {
-  max-width: 100%;
-  color: var(--text);
-  font-size: clamp(15px, 2.2vw, 21px);
-  font-weight: 750;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-.game-flow-fx-result.is-victory .game-flow-fx-result-banner::before,
-.game-flow-fx-result.is-victory .game-flow-fx-result-banner::after {
+.game-flow-fx-result-banner::before,
+.game-flow-fx-result-banner::after {
+  content: "";
+  width: min(78vw, 620px);
+  height: 2px;
+  margin-block: 8px;
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(var(--flow-accent), 0.65),
-    rgba(var(--flow-color), 0.35),
+    var(--light),
+    #fff,
+    var(--light),
     transparent
   );
 }
+.game-flow-fx-result-banner b {
+  font-size: clamp(17px, 2.5vw, 25px);
+}
 .game-flow-fx-result-particles i {
   position: absolute;
+  top: -10%;
   left: var(--flow-particle-x);
-  top: -24px;
-  width: 7px;
-  height: 15px;
-  border-radius: 2px;
-  background: rgb(var(--flow-color));
+  width: 11px;
+  height: 20px;
+  background: var(--light);
   opacity: 0;
-  animation: flow-confetti 2250ms ease-out var(--flow-particle-delay) both;
+  animation: celebrate calc(var(--flow-duration) - var(--flow-particle-delay))
+    linear var(--flow-particle-delay) both;
 }
-.game-flow-fx-result-particles i:nth-child(3n) {
-  width: 5px;
-  height: 12px;
-  background: rgb(var(--flow-accent));
+.is-victory .game-flow-fx-result-particles i:nth-child(3n) {
+  background: #fe96ec;
 }
-.game-flow-fx-result-particles i:nth-child(4n) {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.is-victory .game-flow-fx-result-particles i:nth-child(4n) {
+  background: #55f3ff;
 }
-.game-flow-fx-result:is(.is-defeat, .is-draw) .game-flow-fx-result-rays {
-  width: min(90vw, 850px);
-  aspect-ratio: 1.5;
-  border: 1px solid rgba(var(--flow-color), 0.14);
-  border-radius: 50%;
-  background: radial-gradient(
-    ellipse,
-    rgba(var(--flow-accent), 0.1),
-    transparent 70%
+.game-flow-fx-result-particles i:nth-child(2n) {
+  clip-path: polygon(
+    50% 0,
+    64% 39%,
+    100% 50%,
+    64% 61%,
+    50% 100%,
+    36% 61%,
+    0 50%,
+    36% 39%
   );
-  mask-image: none;
-  animation-name: flow-settle-ring;
 }
-.game-flow-fx-result:is(.is-defeat, .is-draw) .game-flow-fx-result-particles i {
-  top: 18%;
-  width: 3px;
-  height: 3px;
+.game-flow-fx-result:not(.is-victory) .game-flow-fx-result-particles i {
+  width: 5px;
+  height: 5px;
+  box-shadow: 0 0 9px var(--light);
   border-radius: 50%;
-  background: rgba(var(--flow-color), 0.5);
-  animation-name: flow-mote;
-  animation-duration: 2200ms;
 }
-.game-flow-fx-result:is(.is-defeat, .is-draw)
-  .game-flow-fx-result-particles
-  i:nth-child(2n) {
-  display: none;
-}
-
-/* 全レイヤーを同時に収束させ、旧UIの帯や影だけが残るフレームを作らない。 */
 @keyframes flow-veil {
-  0% {
+  0%,
+  100% {
     opacity: 0;
   }
-  20%,
-  76% {
+  16%,
+  77% {
     opacity: 1;
   }
+}
+@keyframes stage-scan {
+  0%,
+  96%,
   100% {
     opacity: 0;
+    transform: translateX(-50%) rotate(calc(var(--angle) * -0.7));
+  }
+  18% {
+    opacity: 0.56;
+  }
+  55% {
+    opacity: 0.46;
+    transform: rotate(var(--angle));
   }
 }
-@keyframes flow-light-fade {
+@keyframes stage-rays {
   0% {
     opacity: 0;
-  }
-  24%,
-  68% {
-    opacity: 0.72;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-@keyframes flow-light-sweep {
-  0% {
-    transform: translateX(-50%) rotate(var(--light-start));
-  }
-  100% {
-    transform: translateX(-50%) rotate(var(--light-end));
-  }
-}
-@keyframes flow-rays {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, -50%) rotate(-5deg) scale(0.92);
-  }
-  25%,
-  68% {
-    opacity: 0.8;
-  }
-  100% {
-    opacity: 0;
-    transform: translate(-50%, -50%) rotate(7deg) scale(1.04);
-  }
-}
-@keyframes flow-ring {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, -50%) scale(0.8);
+    transform: scale(0.55) rotate(-10deg);
   }
   24% {
-    opacity: 0.85;
+    opacity: 0.21;
+  }
+  77% {
+    opacity: 0.07;
   }
   100% {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(1.5);
+    transform: scale(1.42) rotate(10deg);
   }
 }
-@keyframes flow-banner {
+@keyframes stage-ripple {
+  0%,
+  10% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  27% {
+    opacity: 0.74;
+  }
+  92%,
+  100% {
+    opacity: 0;
+    transform: scale(1.52);
+  }
+}
+@keyframes stage-strike {
+  0%,
+  8% {
+    opacity: 0;
+    transform: translateX(-115%);
+  }
+  28%,
+  50% {
+    opacity: 0.85;
+  }
+  82%,
+  100% {
+    opacity: 0;
+    transform: translateX(108%);
+  }
+}
+@keyframes stage-title {
+  0%,
+  9% {
+    opacity: 0;
+    transform: scale(0.76);
+    clip-path: inset(45% 25%);
+  }
+  24% {
+    opacity: 1;
+    transform: scale(1.06);
+    clip-path: inset(0);
+  }
+  36%,
+  76% {
+    opacity: 1;
+    transform: scale(1);
+    clip-path: inset(0);
+  }
+  98%,
+  100% {
+    opacity: 0;
+    transform: scale(1.12);
+    clip-path: inset(0);
+  }
+}
+@keyframes turn-reveal {
+  0%,
+  100% {
+    opacity: 0;
+    transform: scaleY(0.05) skewY(-2deg);
+  }
+  17%,
+  73% {
+    opacity: 1;
+    transform: scaleY(1) skewY(0deg);
+  }
+}
+@keyframes turn-announce {
   0%,
   5% {
     opacity: 0;
-    transform: translate(-50%, calc(-50% + 12px)) scale(0.98);
-  }
-  24%,
-  74% {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
-  }
-  100% {
-    opacity: 0;
-    transform: translate(-50%, calc(-50% - 6px)) scale(1);
-  }
-}
-@keyframes flow-streak {
-  0% {
-    opacity: 0;
-    transform: translateX(0);
-  }
-  20%,
-  65% {
-    opacity: 0.7;
-  }
-  100% {
-    opacity: 0;
-    transform: translateX(230vw);
-  }
-}
-@keyframes flow-turn-wash {
-  0% {
-    opacity: 0;
-    transform: scaleY(0.88);
+    transform: translateX(-18%);
   }
   22%,
   72% {
     opacity: 1;
-    transform: scaleY(1);
+    transform: translateX(0);
   }
+  92%,
   100% {
     opacity: 0;
-    transform: scaleY(1);
+    transform: translateX(14%);
   }
 }
-@keyframes flow-confetti {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, -12px, 0) rotate(0)
-      scale(var(--flow-particle-scale));
-  }
-  18%,
-  68% {
-    opacity: 0.76;
-  }
+@keyframes celebrate {
+  0%,
   100% {
     opacity: 0;
-    transform: translate3d(var(--flow-particle-drift), 106vh, 0)
+  }
+  15%,
+  76% {
+    opacity: 0.92;
+  }
+  from {
+    transform: translate(0, 0) scale(var(--flow-particle-scale));
+  }
+  to {
+    transform: translate(var(--flow-particle-drift), 112vh)
       rotate(var(--flow-particle-spin)) scale(var(--flow-particle-scale));
-  }
-}
-@keyframes flow-settle-ring {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, -50%) scale(1.08);
-  }
-  28%,
-  68% {
-    opacity: 0.8;
-  }
-  100% {
-    opacity: 0;
-    transform: translate(-50%, -50%) scale(0.96);
-  }
-}
-@keyframes flow-mote {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, 0, 0);
-  }
-  28%,
-  62% {
-    opacity: 0.5;
-  }
-  100% {
-    opacity: 0;
-    transform: translate3d(var(--flow-particle-drift), 60vh, 0);
-  }
-}
-@media (max-width: 480px) {
-  .game-flow-fx-live-start-banner,
-  .game-flow-fx-turn-banner {
-    padding-inline: 8px;
-  }
-  .game-flow-fx-result-banner {
-    min-height: 230px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
